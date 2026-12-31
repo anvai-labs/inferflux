@@ -156,6 +156,8 @@ struct InferenceRequest {
   // Empty keeps default stateless OpenAI-compatible semantics.
   std::string session_id;
   std::string client_request_id; // Stable caller-provided trace/debug tag.
+  std::string
+      cache_subject; // Authenticated principal for retained prompt state.
   bool session_lease_acquired{false};
   std::string prompt;
   // Detected chat template family for this request's prompt — set once at

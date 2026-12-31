@@ -1,16 +1,126 @@
 """Contracts for the localhost serving comparison. No model or device required."""
 
+import io
+import json
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import benchmark_local_serving as bench
 import serving_memory as memory
 
 
 class ServingBenchmarkTests(unittest.TestCase):
+    def test_cache_workloads_prime_each_client_and_only_edit_the_suffix(self):
+        def prompt(work, repeat, i=0):
+            _, text, _ = bench.make_case(work, 8, repeat, i)
+            return bench.extend_prompt(text, 1024, 40)
+
+        self.assertNotEqual(prompt("herbs", 0), prompt("herbs", 1))
+        for work in ("repeated", "edited"):
+            self.assertEqual(len({prompt(work, 0, i) for i in range(8)}), 8)
+        for repeat, number in enumerate(("ten", "six", "five")):
+            self.assertEqual(prompt("repeated", repeat), prompt("repeated", 0))
+            self.assertEqual(prompt("edited", repeat),
+                             prompt("edited", 0).replace("Give ten", f"Give {number}"))
+
+    def test_reuse_summary_counts_input_tokens_across_passes(self):
+        runs = []
+        for count, cached in [(10, 0), (90, 80)]:
+            rows = [dict(start=1, end=2, input_tokens=count, output_tokens=8,
+                         finish="length", cached_tokens=cached)]
+            runs.append(dict(rows=rows, stats=dict(clients=1, **bench.summarize(rows))))
+        combined = bench.compare_repeats(runs)[1]
+        self.assertEqual(combined["cached_tokens"], 80)
+        self.assertEqual(combined["cached_requests"], 1)
+        self.assertEqual(combined["reuse_fraction"], .8)
+        del runs[0]["rows"][0]["cached_tokens"]
+        self.assertNotIn("reuse_fraction", bench.compare_repeats(runs)[1])
+
+    def test_reuse_requires_valid_server_counters(self):
+        data = dict(choices=[dict(text="ok", finish_reason="stop")],
+                    usage=dict(prompt_tokens=20, completion_tokens=1))
+        row = bench.unpack("/v1/completions", data)
+        self.assertNotIn("cached_tokens", row)
+        for bad in (-1, 21, True, "5", .5):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "cached_tokens"):
+                data["usage"]["prompt_tokens_details"] = dict(cached_tokens=bad)
+                bench.unpack("/v1/completions", data)
+
+    def run_cache_cli(self, counts, *options):
+        def replies():
+            for cached in counts:
+                usage = dict(prompt_tokens=40, completion_tokens=1)
+                if cached is not None:
+                    usage["prompt_tokens_details"] = dict(cached_tokens=cached)
+                yield json.dumps(dict(choices=[dict(text="ok", finish_reason="length")],
+                                      usage=usage)).encode()
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            argv = ["bench", "--engine", "llama", "--format", "qwen25-text", "--port", "1",
+                    "--model", "local", "--clients", "1", "--workload", "repeated",
+                    "--output", str(path), *options]
+            with mock.patch.object(bench.http.client, "HTTPConnection") as conn, \
+                    mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stdout", io.StringIO()):
+                response = conn.return_value.getresponse.return_value
+                response.status = 200
+                response.read.side_effect = replies()
+                bench.main()
+            return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def test_no_reuse_cli_checks_warmup_and_every_timed_pass(self):
+        runs = self.run_cache_cli([0, 0, 0], "--require-no-reuse")
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(runs[0]["stats"]["reuse_fraction"], 0)
+        self.assertEqual(runs[0]["rows"][0]["prompt_sha256"], runs[1]["rows"][0]["prompt_sha256"])
+        for counts in ([1, 0, 0], [0, 0, 1], [0, None, 0]):
+            with self.subTest(counts=counts), self.assertRaisesRegex(ValueError, "cached_tokens"):
+                self.run_cache_cli(counts, "--require-no-reuse")
+
+    def test_minimum_reuse_cli_checks_each_timed_pass_without_counting_warmup(self):
+        runs = self.run_cache_cli([0, 32, 39], "--min-reuse-fraction", "0.8")
+        self.assertEqual(runs[0]["stats"]["cached_tokens"], 32)
+        with self.assertRaisesRegex(ValueError, "reuse"):
+            self.run_cache_cli([0, 39, 31], "--min-reuse-fraction", "0.8")
+
+    def test_cache_probe_rejects_unprimed_rows_and_duplicate_suffixes(self):
+        for options in (["--clients", "1", "2"], ["--requests", "2"],
+                        ["--workload", "edited", "--repeats", "9"],
+                        ["--min-reuse-fraction", "nan"]):
+            with self.subTest(options=options), mock.patch.object(sys, "stderr", io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                self.run_cache_cli([], *options)
+
+    def test_cache_gate_rechecks_saved_pairs(self):
+        import cache_serving_gate
+
+        def samples():
+            return self.run_cache_cli([0, 0, 0], "--tokens", "1")
+
+        left, right = samples(), samples()
+        report = cache_serving_gate.compare(left, right, 2, require_no_reuse=True)
+        self.assertEqual(report["clients"], 1)
+        self.assertEqual(report["first"]["reuse_fraction"], 0)
+        cached = self.run_cache_cli([0, 10, 20], "--tokens", "1")
+        self.assertAlmostEqual(cache_serving_gate.compare(left, cached, 2)["second"]["reuse_fraction"], .375)
+        with self.assertRaisesRegex(ValueError, "zero cached_tokens"):
+            cache_serving_gate.compare(left, cached, 2, require_no_reuse=True)
+        for broken in (right[:1], [right[0], right[0]]):
+            with self.assertRaises(ValueError):
+                cache_serving_gate.compare(left, broken, 2)
+        for key, bad in [("cached_tokens", 1), ("prompt_sha256", "different"),
+                         ("input_tokens", 41), ("finish", "stop")]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                right = samples()
+                right[1]["rows"][0][key] = bad
+                cache_serving_gate.compare(left, right, 2, require_no_reuse=True)
+
     def test_saved_full_budget_report_rechecks_finish_and_usage(self):
         samples = [(t, 12, 0, 8, 4, 1) for t in (0, 2)]
         for count, reason in [(8, "stop"), (7, "length"), (8, "length")]:

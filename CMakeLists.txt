@@ -117,6 +117,7 @@ add_library(inferflux_core STATIC
   runtime/prefix_cache/prefix_cache.cpp
   runtime/prefix_cache/prefix_cache.h
   runtime/prefix_cache/radix_prefix_cache.cpp
+  runtime/prefix_cache/prompt_checkpoint.cpp
   runtime/prefix_cache/radix_prefix_cache.h
   model/tokenizer/simple_tokenizer.cpp
   model/tokenizer/simple_tokenizer.h
@@ -771,6 +772,7 @@ add_executable(inferflux_tests
   tests/unit/test_http_closed_peer.cpp
   tests/unit/test_incremental_utf8.cpp
   tests/unit/test_scheduler.cpp
+  tests/unit/test_prompt_checkpoint.cpp
   tests/unit/test_batch_selection_policy.cpp
   tests/unit/test_session_handle_manager.cpp
   tests/unit/test_sequence_slot_manager.cpp
@@ -1379,7 +1381,7 @@ if(Python3_Interpreter_FOUND)
             StubIntegrationTests.test_inferctl_admin_cache_rejects_multiple_operations
             StubIntegrationTests.test_inferctl_admin_cache_tokens_requires_warm
             StubIntegrationTests.test_inferctl_admin_cache_warm_requires_tokens
-            StubIntegrationTests.test_inferctl_admin_cache_warm_requires_completion
+            StubIntegrationTests.test_inferctl_admin_cache_warm_tokens_only
             StubIntegrationTests.test_inferctl_admin_cache_completion_tokens_requires_integer
             StubIntegrationTests.test_inferctl_admin_cache_status_auth_failure
             StubIntegrationTests.test_inferctl_admin_api_keys_rejects_multiple_operations
@@ -1451,6 +1453,13 @@ if(Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE}
                    tests/integration/local_serving_benchmark_test.py)
   set_tests_properties(IntegrationLocalServingBenchmark PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    TIMEOUT 30)
+
+  add_test(NAME IntegrationCacheAnswerGate
+           COMMAND ${Python3_EXECUTABLE}
+                   tests/integration/cache_answer_gate_test.py)
+  set_tests_properties(IntegrationCacheAnswerGate PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     TIMEOUT 30)
 

@@ -2,6 +2,7 @@
 
 #include "runtime/backends/llama/llama_cpp_backend.h"
 #include "runtime/disaggregated/kv_channel.h"
+#include "runtime/execution/batch_executor.h"
 #include "runtime/prefix_cache/radix_prefix_cache.h"
 #include "scheduler/fairness_controller.h"
 #include "scheduler/request_requeue.h"
@@ -3531,6 +3532,13 @@ TEST_CASE("Embedding slices share admission with chat and preserve usage",
 namespace {
 class LocalBatchBackend final : public PositionCheckingBackend {
 public:
+  bool in_place = false;
+  int prefix_copies = 0;
+  bool SupportsInPlacePrefixReuse() const override { return in_place; }
+  bool CopySequencePrefix(int source, int target, int tokens) override {
+    ++prefix_copies;
+    return PositionCheckingBackend::CopySequencePrefix(source, target, tokens);
+  }
   int capacity = 2;
   int token_cap = 512;
   std::function<void(const std::vector<UnifiedBatchInput> &,
@@ -3687,6 +3695,126 @@ TEST_CASE("Phased replies distinguish an early stop from a full token budget",
   CHECK_FALSE(stopped.finish_reason_length);
   CHECK(limited.completion_tokens == 4);
   CHECK(limited.finish_reason_length);
+}
+
+TEST_CASE("Saturated exact repeats reuse each completed slot in place",
+          "[scheduler][cache_ownership][prefix_transfer]") {
+  // A configured worker does not imply this backend uses split decode.
+  LocalBatchFixture f(true, 2, false, 16384, 1, 0, 8);
+  f.backend->in_place = true;
+  for (int wave = 0; wave < 4; ++wave) {
+    CAPTURE(wave);
+    // A backend that normally supports trimming can still reject a suffix.
+    f.backend->hybrid_trim_fails = wave == 3;
+    std::vector<std::future<InferenceResult>> replies;
+    for (int i = 0; i < 8; ++i) {
+      const int prompt = wave % 2 ? 7 - i : i;
+      replies.push_back(
+          f.add(1 + 8 * wave + i, std::string(1, 'a' + prompt), 2));
+    }
+    f.run();
+    for (auto &reply : replies) {
+      const auto result = reply.get();
+      REQUIRE(result.completion == "xx");
+      CHECK(result.cached_prompt_tokens == (wave == 1 || wave == 2 ? 39 : 0));
+    }
+    CHECK(f.backend->prefix_copies == 0);
+    CHECK(f.backend->position_violations == 0);
+    CHECK(f.backend->generate_calls == 0);
+    REQUIRE(f.prefix->LiveSequences() == 8);
+    CHECK(f.cache->NumFreeBlocks() == 0);
+    for (const auto &slot : f.scheduler->SlotManager()->GetSlotStatus()) {
+      CHECK(slot.generation == static_cast<uint64_t>(wave + 1));
+    }
+  }
+  while (f.prefix->LiveSequences() > 0)
+    REQUIRE(f.prefix->EvictOneSequence());
+  CHECK(f.scheduler->SlotManager()->GetFreeSlotCount() == 8);
+  CHECK(f.cache->NumFreeBlocks() == 32);
+}
+
+TEST_CASE("Matching prompts from different principals cannot share KV",
+          "[scheduler][cache_ownership][prefix_isolation]") {
+  const int slots = GENERATE(1, 2);
+  LocalBatchFixture f(true, 2, false, 16384, 0, 0, slots);
+  f.backend->in_place = true;
+  auto run = [&](int id, const std::string &subject) {
+    auto response = f.add(id, "same", 2);
+    f.selection.pending.back()->inference.cache_subject = subject;
+    f.run();
+    return response.get();
+  };
+  CHECK(run(1, "alice").cached_prompt_tokens == 0);
+  CHECK(run(2, "bob").cached_prompt_tokens == 0);
+  CHECK(f.backend->prefix_copies == 0);
+  CHECK(run(3, "bob").cached_prompt_tokens == 39);
+  CHECK(run(4, "alice").cached_prompt_tokens == 0);
+  CHECK(f.backend->position_violations == 0);
+  while (f.prefix->LiveSequences() > 0)
+    REQUIRE(f.prefix->EvictOneSequence());
+  CHECK(f.cache->NumFreeBlocks() == 32);
+}
+
+TEST_CASE("Legacy generation invalidates retained sequence zero",
+          "[scheduler][cache_ownership][prefix_isolation]") {
+  LocalBatchFixture f(true, 2, false, 16384, 0, 0, 1);
+  f.backend->in_place = true;
+  auto first = f.add(1, "alpha", 2);
+  f.run();
+  REQUIRE(first.get().completion == "xx");
+  REQUIRE(f.prefix->LiveSequences() == 1);
+  auto legacy = f.add(2, "beta", 2);
+  f.selection.pending.back()->inference.response_format.has_format = true;
+  f.run();
+  CHECK_FALSE(legacy.get().no_backend);
+  CHECK(f.backend->generate_calls == 1);
+  CHECK(f.prefix->LiveSequences() == 0);
+  auto repeat = f.add(3, "alpha", 2);
+  f.run();
+  CHECK(repeat.get().cached_prompt_tokens == 0);
+  CHECK(f.backend->position_violations == 0);
+  REQUIRE(f.prefix->EvictOneSequence());
+  CHECK(f.cache->NumFreeBlocks() == 32);
+}
+
+TEST_CASE("Deferred device results cannot donate overwritten sequence zero",
+          "[scheduler][cache_ownership][prefix_isolation]") {
+  class PlacedBackend final : public PositionCheckingBackend {
+  public:
+    explicit PlacedBackend(std::string name) : name_(std::move(name)) {}
+    DevicePlacement Placement() const override {
+      DevicePlacement p;
+      p.state = "verified_weights";
+      p.effective = name_;
+      return p;
+    }
+
+  private:
+    std::string name_;
+  };
+  auto a = std::make_shared<PlacedBackend>("rocm:0");
+  auto b = std::make_shared<PlacedBackend>("cuda:0");
+  SimpleTokenizer tokenizer;
+  BatchExecutor executor(&tokenizer, std::make_shared<CPUDeviceContext>(),
+                         nullptr, nullptr, nullptr);
+  InferenceRequest first, other, legacy;
+  for (auto *req : {&first, &other}) {
+    req->sequence_id = 0;
+    req->phase = RequestPhase::kPrefill;
+    req->n_past = 0;
+    req->bpe_prompt_tokens = {1, 2, 3};
+    req->max_tokens = 2;
+  }
+  legacy.prompt = "structured";
+  legacy.max_tokens = 2;
+  legacy.response_format.has_format = true;
+  RequestBatch batch;
+  batch.requests = {&first, &other, &legacy};
+  const auto replies = executor.ExecuteBatch(batch, {a, b, a});
+  REQUIRE(replies.size() == 3);
+  REQUIRE(a->generate_calls == 1);
+  CHECK_FALSE(first.cache_prefill_complete);
+  CHECK(other.cache_prefill_complete);
 }
 
 TEST_CASE("Cold full batches avoid immediately replacing every evicted donor",

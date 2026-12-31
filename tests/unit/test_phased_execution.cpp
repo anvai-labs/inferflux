@@ -1,11 +1,55 @@
 #include <catch2/catch_amalgamated.hpp>
 
+#include "runtime/backends/llama/llama_batch_order.h"
 #include "runtime/backends/llama/llama_context_config.h"
 #include "runtime/backends/llama/llama_cpp_backend.h"
 #include "runtime/disaggregated/kv_channel.h"
 #include "scheduler/request_batch.h"
 
 using namespace inferflux;
+
+TEST_CASE(
+    "Decode packs recycled slots in stream order and keeps request indices",
+    "[phased][decode_order]") {
+  std::vector<UnifiedBatchInput> inputs(4);
+  const int slots[] = {6, 4, 7, 5};
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
+    inputs[i].sequence_id = slots[i];
+    inputs[i].tokens = {100 + slots[i]};
+    inputs[i].n_past = 1024;
+  }
+  const auto order = LlamaDecodeOrder(inputs);
+  REQUIRE(order == std::vector<std::size_t>{1, 3, 0, 2});
+  std::vector<int> logits(inputs.size(), -1);
+  for (std::size_t row = 0; row < order.size(); ++row) {
+    logits[order[row]] = static_cast<int>(row);
+  }
+  REQUIRE(logits == std::vector<int>{2, 0, 3, 1});
+
+  SECTION("ordered inputs need no permutation") {
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      inputs[i].sequence_id = static_cast<int>(i);
+    }
+    REQUIRE(LlamaDecodeOrder(inputs).empty());
+  }
+  SECTION("mixed prefill and decode retain the original order") {
+    inputs[0].tokens.push_back(111);
+    REQUIRE(LlamaDecodeOrder(inputs).empty());
+    inputs[0].tokens.clear();
+    REQUIRE(LlamaDecodeOrder(inputs).empty());
+  }
+  SECTION("one-token prefill and rows without logits keep their positions") {
+    inputs[2].n_past = 0;
+    REQUIRE(LlamaDecodeOrder(inputs).empty());
+    inputs[2].n_past = 4;
+    inputs[2].request_logits = false;
+    REQUIRE(LlamaDecodeOrder(inputs).empty());
+  }
+  SECTION("repeated rows for one slot retain their original order") {
+    inputs[3].sequence_id = 4;
+    REQUIRE(LlamaDecodeOrder(inputs).empty());
+  }
+}
 
 TEST_CASE(
     "Generation reserves one logits row per slot without shrinking prefill",

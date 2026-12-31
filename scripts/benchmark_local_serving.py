@@ -3,6 +3,7 @@
 
 import argparse
 import concurrent.futures
+import hashlib
 import http.client
 import json
 import math
@@ -33,14 +34,20 @@ MIXED_CASES = [
 ]
 
 
+EDIT_COUNTS = ("ten", "six", "five", "four", "nine", "seven", "eight", "three", "two")
+
+
 def make_case(workload, clients, repeat, i):
-    tag = f"Card {clients}-{repeat}-{i:03d}. "
+    # The warmup (repeat 0) primes one distinct card per client for cache probes.
+    card = {"repeated": 7, "edited": 8}.get(workload, repeat)
+    tag = f"Card {clients}-{card}-{i:03d}. "
     if workload == "mixed":
         # Rotate the same set by an odd offset to vary the initial batch.
         name, prompt, expected = MIXED_CASES[(i + 5 * (repeat - 1)) % len(MIXED_CASES)]
         return name, tag + prompt, expected
-    return ("herbs", tag + "Write a detailed guide to growing herbs on a balcony. "
-            "Give ten numbered tips with an example for each tip.", None)
+    count = EDIT_COUNTS[repeat] if workload == "edited" else "ten"
+    return (workload, tag + "Write a detailed guide to growing herbs on a balcony. "
+            f"Give {count} numbered tips with an example for each tip.", None)
 
 
 def grade(text, expected):
@@ -86,7 +93,13 @@ def request_body(engine, model, prompt, limit, formatting):
     return route, body
 
 
+def check_cached_tokens(cached, prompt):
+    if type(cached) is not int or not 0 <= cached <= prompt:
+        raise ValueError(f"invalid cached_tokens {cached!r} for {prompt} input tokens")
+
+
 def unpack(route, result):
+    cached = None
     if route == "/api/generate":
         if not result.get("done"):
             raise ValueError("incomplete Ollama response")
@@ -99,9 +112,16 @@ def unpack(route, result):
         reason = choice["finish_reason"]
         prompt = result["usage"]["prompt_tokens"]
         generated = result["usage"]["completion_tokens"]
+        details = result["usage"].get("prompt_tokens_details") or {}
+        cached = details.get("cached_tokens")
+        if cached is not None:
+            check_cached_tokens(cached, prompt)
     if not text or not text.strip() or generated <= 0 or reason not in ("stop", "length"):
         raise ValueError(f"invalid or empty completion ({reason}, {generated} tokens)")
-    return dict(text=text, finish=reason, input_tokens=prompt, output_tokens=generated)
+    row = dict(text=text, finish=reason, input_tokens=prompt, output_tokens=generated)
+    if cached is not None:
+        row["cached_tokens"] = cached
+    return row
 
 
 def check_generation(result, limit, require_length=False):
@@ -111,6 +131,27 @@ def check_generation(result, limit, require_length=False):
     if require_length and (tokens != limit or result["finish"] != "length"):
         raise ValueError(f"expected {limit} tokens and finish=length, "
                          f"got {tokens} and finish={result['finish']}")
+
+
+def cache_summary(rows):
+    """An omitted counter is unknown, even when all reported counts are zero."""
+    if any("cached_tokens" not in row for row in rows):
+        return {}
+    cached = sum(row["cached_tokens"] for row in rows)
+    inputs = sum(row["input_tokens"] for row in rows)
+    return dict(cached_tokens=cached, cached_requests=sum(row["cached_tokens"] > 0 for row in rows),
+                reuse_fraction=cached / inputs if inputs else 0.0)
+
+
+def check_reuse(stats, require_no_reuse, minimum):
+    if not require_no_reuse and minimum is None:
+        return
+    if "cached_tokens" not in stats:
+        raise ValueError("cache checks require cached_tokens from every response")
+    if require_no_reuse and stats["cached_tokens"]:
+        raise ValueError(f"expected zero cached_tokens, got {stats['cached_tokens']}")
+    if minimum is not None and stats["reuse_fraction"] < minimum:
+        raise ValueError(f"expected at least {minimum:.2%} reuse, got {stats['reuse_fraction']:.2%}")
 
 
 def summarize(rows):
@@ -128,7 +169,8 @@ def summarize(rows):
                 input_tokens=sum(r["input_tokens"] for r in rows), output_tokens=tokens,
                 output_tok_s=tokens / duration, requests_s=len(rows) / duration,
                 p50_s=statistics.median(latency), p95_s=latency[math.ceil(.95 * len(rows)) - 1],
-                length_stops=sum(r["finish"] == "length" for r in rows))
+                length_stops=sum(r["finish"] == "length" for r in rows),
+                **cache_summary(rows))
 
 
 def compare_repeats(runs):
@@ -146,7 +188,8 @@ def compare_repeats(runs):
                                mean_requests_s=statistics.mean(run["stats"]["requests_s"]
                                                                for run in group),
                                correct=sum(graded), graded=len(graded),
-                               pooled_p95_s=latency[math.ceil(.95 * len(latency)) - 1])
+                               pooled_p95_s=latency[math.ceil(.95 * len(latency)) - 1],
+                               **cache_summary(rows))
     return report
 
 
@@ -157,7 +200,6 @@ def measure(args, clients, repeat, count, warmup=False):
         headers["Authorization"] = "Bearer " + os.environ["INFERCTL_API_KEY"]
 
     def ask(i):
-        # Keep prompts distinct across concurrency levels and repetitions.
         tag = f"{clients}-{repeat}-{i:03d}"
         task, prompt, expected = make_case(args.workload, clients, repeat, i)
         if args.input_tokens:
@@ -181,6 +223,7 @@ def measure(args, clients, repeat, count, warmup=False):
                                  f"server reported {result['input_tokens']}")
             check_generation(result, limit, args.require_length)
             return dict(tag=tag, task=task, correct=grade(result["text"], expected),
+                        prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
                         start=start, end=end, **result)
         finally:
             conn.close()
@@ -190,6 +233,7 @@ def measure(args, clients, repeat, count, warmup=False):
     stats = summarize(rows)
     if stats["peak"] != clients:
         raise RuntimeError("client concurrency target not reached")
+    check_reuse(stats, args.require_no_reuse, None if warmup else args.min_reuse_fraction)
     return dict(clients=clients, repeat=repeat, **stats), rows
 
 
@@ -198,15 +242,22 @@ def main():
     parser.add_argument("--engine", choices=["inferflux", "ollama", "llama"], required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--model", required=True)
-    parser.add_argument("--workload", choices=["herbs", "mixed"], default="herbs")
+    parser.add_argument("--workload", choices=["herbs", "mixed", "repeated", "edited"],
+                        default="herbs", help="repeated and edited reuse each warmup card "
+                        "verbatim or with one changed suffix word")
     parser.add_argument("--format", choices=["qwen4-text", "qwen25-text", "tinyllama-text", "chat"],
                         default="chat")
     parser.add_argument("--clients", type=int, nargs="+", default=[1, 4, 8])
-    parser.add_argument("--requests", type=int, default=16)
+    parser.add_argument("--requests", type=int, help="16 per pass, or one per client for cache probes")
     parser.add_argument("--tokens", type=int, default=32)
     parser.add_argument("--require-length", action="store_true",
                         help="require every reply, including warmup, to reach its token "
                              "limit and report finish=length (fixed-budget replays only)")
+    reuse = parser.add_mutually_exclusive_group()
+    reuse.add_argument("--require-no-reuse", action="store_true",
+                       help="require zero cached_tokens in every response including warmup")
+    reuse.add_argument("--min-reuse-fraction", type=float,
+                       help="minimum fraction of input tokens served from cache in each timed pass")
     parser.add_argument("--input-tokens", type=int, choices=[256, 1024],
                         help="pad the herbs prompt and verify the server's input count")
     parser.add_argument("--short-tokens", type=int,
@@ -214,6 +265,15 @@ def main():
     parser.add_argument("--repeats", type=int, default=2)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    probe = args.workload in ("repeated", "edited")
+    if args.requests is None:
+        args.requests = args.clients[0] if probe else 16
+    if probe and (len(args.clients) != 1 or args.requests != args.clients[0]):
+        parser.error("cache probes require one --clients value and one request per client")
+    if args.workload == "edited" and args.repeats >= len(EDIT_COUNTS):
+        parser.error(f"edited supports up to {len(EDIT_COUNTS) - 1} distinct suffixes")
+    if args.min_reuse_fraction is not None and not 0 < args.min_reuse_fraction <= 1:
+        parser.error("--min-reuse-fraction must be greater than 0 and at most 1")
     if min(*args.clients, args.tokens, args.repeats) < 1 or args.requests < max(args.clients):
         parser.error("positive counts and at least one request per client required")
     if args.workload == "mixed" and args.requests % len(MIXED_CASES):
@@ -222,8 +282,8 @@ def main():
         if args.short_tokens is None:
             args.short_tokens = {"qwen25-text": 40, "tinyllama-text": 48,
                                  "qwen4-text": 55}.get(args.format)
-        if args.workload != "herbs" or not args.short_tokens or args.short_tokens < 1:
-            parser.error("length runs require herbs and a known short prompt count")
+        if args.workload == "mixed" or not args.short_tokens or args.short_tokens < 1:
+            parser.error("length runs require a fixed workload and a known short prompt count")
     runs = []
     with args.output.open("x") as out:
         warm, _ = measure(args, max(args.clients), 0, max(args.clients), warmup=True)

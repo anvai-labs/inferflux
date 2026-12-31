@@ -196,6 +196,63 @@ charged to the standalone prefill timer. With refill
 enabled, one group can span many admission batches. Use client timings
 for individual response latency.
 
+### Prompt state under slot pressure
+
+The scheduler can reuse a completed prompt on an eligible synchronous
+llama.cpp backend. The number of live sequence slots stays fixed. Host
+checkpoints use a separate, opt-in byte budget shared across the scheduler.
+Neither feature increases the GPU context or the scheduler page ceiling.
+
+```mermaid
+flowchart TD
+    A[Tokenized text request] --> B{Eligible hybrid model with checkpoints?}
+    B -->|Yes| C{Matching host state?}
+    C -->|Yes| D[Restore into an empty slot]
+    D --> E[Replay final token for fresh logits]
+    C -->|No| F[Prefill and consider saving before final token]
+    B -->|No| G{Reusable radix donor?}
+    G -->|No| H[Prefill empty slot]
+    G -->|Yes| I{Exact match and eligible full pool?}
+    I -->|Yes| J[Transfer completed slot and page references]
+    I -->|No| K[Copy surviving prefix into another slot]
+    J --> L[Trim safely and evaluate remaining tokens]
+    K --> L
+    D -->|Restore failed| H
+    E -->|Replay failed| H
+    L -->|Trim failed| H
+    H --> M[Decode]
+    F --> M
+    E --> M
+    L --> M
+```
+
+A live transfer claims a completed generation and gives the incoming
+request a fresh lease. A stale completion cannot release the next owner's
+slot. The donor leaves the radix tree and the request takes its existing
+page references. Full generation paths that overwrite sequence zero must
+invalidate its idle donor. The scheduler checks the authenticated subject
+and backend for reuse. Anonymous traffic shares one subject.
+
+Hybrid and recurrent models may be unable to remove a generated suffix.
+With a host budget, the scheduler stores the sequence immediately before
+the final prompt token. A hit needs an equal token count and identical
+saved prefix on the same backend and subject. A successful suffix replay
+earns reuse credit. A failed restore or replay clears the slot and
+recomputes the prompt. This path excludes sessions, split decode workers,
+asynchronous execution and prompts shorter than 32 tokens. Host snapshot
+selection uses least-recently-used eviction. Adaptive retention consults
+the last 128 prompt observations before saving a snapshot or donating a
+radix sequence under pressure. A fingerprint informs admission only.
+
+A full pool can produce decode rows in arbitrary slot order. For one
+token per distinct slot, the llama.cpp backend packs the rows in ascending
+slot order to group consecutive KV streams. Each original request retains
+its own logits index. Sampling follows the original request order.
+
+Use [cache configuration](CONFIG_REFERENCE.md) to select a budget and
+[cache replays](CACHE_BENCHMARK.md) to compare throughput, host RSS and
+accepted reuse. The status command is `inferctl admin cache --table`.
+
 ### Completion token accounting
 
 The batched executor counts tokens per active sequence. For individual

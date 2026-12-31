@@ -40,6 +40,33 @@ flowchart LR
 | `inferctl server restart [--config PATH] [--no-wait]` | stop + start |
 | `inferctl server logs [--tail N]` | tail/follow server log |
 
+### Prefix cache controls
+
+`inferctl serve`, `inferctl server start` and `inferctl server restart`
+accept `--prefix-cache-capacity N`, `--prefix-checkpoint-mib N` and
+`--adaptive-prefix-retention true|false`. These flags set the
+[corresponding environment variables](CONFIG_REFERENCE.md#prefix-reuse-across-requests)
+for the launched process, overriding inherited values for that invocation.
+They leave the YAML file unchanged.
+
+```bash
+./build/inferctl server start --config config/server.yaml \
+  --prefix-cache-capacity 256 --prefix-checkpoint-mib 512 \
+  --adaptive-prefix-retention true
+./build/inferctl admin cache --status --table
+```
+
+Use an admin-scoped `INFERCTL_API_KEY` for status. Omit `--table` for JSON.
+Compare checkpoint saves and restores with reused tokens under your workload.
+A lookup hit alone does not establish that the model skipped prefill.
+
+To seed radix metadata while the cache has no live sequence donors, use
+`inferctl admin cache --warm --tokens 1,2,3` with an admin key. The
+`metadata_only` result means no model computation took place. Use a real
+generation request to populate reusable KV state. Older scripts can still
+pass `--completion TEXT` and `--completion-tokens N`. The CLI warns and
+omits those values from the request.
+
 ### Local file paths
 
 | File | Location |

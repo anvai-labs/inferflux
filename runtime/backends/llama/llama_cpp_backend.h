@@ -117,6 +117,15 @@ public:
          std::vector<TokenLogprob> *out_logprobs = nullptr,
          int first_token = -1, const std::vector<std::string> &stop_seqs = {},
          int *out_generated_tokens = nullptr) override;
+  uint64_t PromptCheckpointEpoch() const;
+  virtual bool RequiresPromptCheckpoint() const;
+  virtual bool SupportsInPlacePrefixReuse() const;
+  // Check the prompt boundary and size before allocating any host payload.
+  virtual std::size_t PromptCheckpointSize(int sequence_id, int tokens) const;
+  virtual bool WritePromptCheckpoint(int sequence_id, uint8_t *data,
+                                     std::size_t size);
+  virtual bool ReadPromptCheckpoint(int sequence_id, const uint8_t *data,
+                                    std::size_t size, int tokens);
   bool CopySequencePrefix(int src_seq, int dst_seq, int n_tokens) override;
   bool TruncateSequence(int sequence_id, int keep_from) override;
   PrefillResult PrefillPartial(const std::string &prompt, int sequence_id,
@@ -234,6 +243,7 @@ private:
   TokenLogprob CollectLogprob(int token_id, const std::string &token_str,
                               int top_n) const;
 
+  uint64_t checkpoint_epoch_{0};
   llama_model *model_{nullptr};
   llama_context *context_{nullptr};
   const struct llama_vocab *vocab_{nullptr};

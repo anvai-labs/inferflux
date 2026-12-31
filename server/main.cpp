@@ -52,6 +52,7 @@ using ModelConfig = inferflux::ModelLoadSpec;
 
 namespace {
 using inferflux::ParseBool;
+using inferflux::ParseNonnegativeSize;
 using inferflux::ToLower;
 using inferflux::Trim;
 
@@ -358,6 +359,18 @@ int main(int argc, char **argv) {
         if (config["runtime"]["prefix_cache_capacity"])
           prefix_cache_capacity =
               config["runtime"]["prefix_cache_capacity"].as<std::size_t>();
+        if (const auto mib = config["runtime"]["prefix_checkpoint_mib"]) {
+          if (!mib.IsScalar() ||
+              !ParseNonnegativeSize(mib.Scalar(),
+                                    scheduler_config.prefix_checkpoint_mib,
+                                    inferflux::kMaxMiB))
+            throw YAML::RepresentationException(
+                mib.Mark(), "runtime.prefix_checkpoint_mib must be a "
+                            "nonnegative integer that fits in bytes");
+        }
+        if (const auto adaptive =
+                config["runtime"]["adaptive_prefix_retention"])
+          scheduler_config.adaptive_prefix_retention = adaptive.as<bool>();
         if (config["runtime"]["cuda"] && config["runtime"]["cuda"]["enabled"]) {
           cuda_enabled = config["runtime"]["cuda"]["enabled"].as<bool>();
         }
@@ -861,11 +874,22 @@ int main(int argc, char **argv) {
   }
   if (const char *env_prefix_cap =
           std::getenv("INFERFLUX_PREFIX_CACHE_CAPACITY")) {
-    auto cap = ParsePositiveSize(env_prefix_cap);
-    if (cap > 0) {
-      prefix_cache_capacity = cap;
+    if (!ParseNonnegativeSize(env_prefix_cap, prefix_cache_capacity))
+      inferflux::log::Warn("server",
+                           "Ignoring invalid INFERFLUX_PREFIX_CACHE_CAPACITY");
+  }
+  if (const char *mib = std::getenv("INFERFLUX_PREFIX_CHECKPOINT_MIB")) {
+    if (!ParseNonnegativeSize(mib, scheduler_config.prefix_checkpoint_mib,
+                              inferflux::kMaxMiB)) {
+      inferflux::log::Error("server",
+                            "INFERFLUX_PREFIX_CHECKPOINT_MIB must be "
+                            "a nonnegative integer that fits in bytes");
+      return 1;
     }
   }
+  scheduler_config.adaptive_prefix_retention =
+      inferflux::ParseBoolEnv("INFERFLUX_ADAPTIVE_PREFIX_RETENTION",
+                              scheduler_config.adaptive_prefix_retention);
   if (const char *env_cuda = std::getenv("INFERFLUX_CUDA_ENABLED")) {
     std::string value = env_cuda;
     cuda_enabled = (value == "true" || value == "1");

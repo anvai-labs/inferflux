@@ -7,6 +7,17 @@ distributed with llama.cpp. We used one WSL2 workstation with a Ryzen 9
 7950X, a Radeon AI PRO R9700 (32 GB) and an RTX 4000 Ada (20 GB).
 We ran one benchmark server at a time.
 
+In the historical tables, **0/0** means zero RAM prompt-cache budget and
+zero context checkpoints. A live slot may still reuse prompt tokens.
+The measurements below predate in-place slot transfer and host
+checkpoints in InferFlux.
+
+For [repeated 1,024-token prompts at eight clients](CACHE_BENCHMARK.md#eight-occupied-slots-on-cuda-and-rocm),
+we separately compared both servers with reuse enabled and disabled on
+llama.cpp v1.3.0. With reuse enabled, InferFlux led on Qwen4 on the
+R9700 (192.65 vs 155.72 tokens/s). Standalone llama-server led on
+Qwen2.5 on the RTX (635.14 vs 562.77 tokens/s).
+
 ## What the measurements support
 
 **At eight clients on the R9700, InferFlux served Qwen4 short requests
@@ -20,7 +31,7 @@ generated tokens per response.
 | --- | ---: | ---: | ---: | ---: |
 | InferFlux on ROCm | 164.39 | 1.572 | 21,274 | 18,843 |
 | llama-server | 59.77 | 4.996 | 21,360 | 27,121 |
-| llama-server cache off | 176.40 | 1.529 | 21,337 | 19,205 |
+| llama-server 0/0 | 176.40 | 1.529 | 21,337 | 19,205 |
 | Ollama | 65.62 | 4.663 | 21,288 | 26,945 |
 
 The default llama-server log shows an 8,192 MiB host prompt cache limit
@@ -70,7 +81,7 @@ and 8 clients. The model names denote the same Q4_K_M file across servers.
 | Qwen4 35B-A3B | InferFlux | 49.51 (50.3 / 48.7) | 119.42 (122.1 / 116.7) | 164.39 (164.3 / 164.5) | 0.679 / 1.164 / 1.572 |
 | Qwen4 35B-A3B | llama-server | 29.01 (34.3 / 23.7) | 45.79 (53.2 / 38.4) | 59.77 (62.2 / 57.3) | 1.662 / 3.775 / 4.996 |
 | Qwen4 35B-A3B | Ollama | 31.68 (27.1 / 36.3) | 46.98 (35.1 / 58.9) | 65.62 (58.2 / 73.0) | 1.420 / 4.190 / 4.663 |
-| Qwen4 35B-A3B | llama-server cache off | 52.00 (50.3 / 53.7) | 117.19 (118.3 / 116.1) | 176.40 (176.4 / 176.4) | 0.681 / 1.205 / 1.529 |
+| Qwen4 35B-A3B | llama-server 0/0 | 52.00 (50.3 / 53.7) | 117.19 (118.3 / 116.1) | 176.40 (176.4 / 176.4) | 0.681 / 1.205 / 1.529 |
 | Qwen2.5 3B | InferFlux | 105.51 (107.2 / 103.8) | 292.89 (291.0 / 294.8) | 529.31 (525.6 / 533.0) | 0.325 / 0.447 / 0.495 |
 | Qwen2.5 3B | llama-server | 117.91 (116.6 / 119.2) | 288.49 (263.1 / 313.9) | 506.15 (508.4 / 503.9) | 0.319 / 0.749 / 0.518 |
 | Qwen2.5 3B | Ollama | 115.69 (114.6 / 116.8) | 294.62 (299.3 / 290.0) | 443.84 (458.8 / 428.9) | 0.306 / 0.490 / 0.601 |
@@ -88,7 +99,7 @@ per GiB of additional dedicated GPU memory.
 | Qwen4 35B-A3B | InferFlux | 5 | 21075 | 21274 / 21275 / 21274 | 209 | 18843 | 553 | 7.91 |
 | Qwen4 35B-A3B | llama-server | 5 | 21119 | 21360 / 21360 / 21360 | 218 | 27121 | 8765 | 2.87 |
 | Qwen4 35B-A3B | Ollama | 5 | 21132 | 21288 / 21288 / 21288 | 168 | 26945 | 8604 | 3.16 |
-| Qwen4 35B-A3B | llama-server cache off | 5 | 21119 | 21337 / 21337 / 21337 | 211 | 19205 | 877 | 8.47 |
+| Qwen4 35B-A3B | llama-server 0/0 | 5 | 21119 | 21337 / 21337 / 21337 | 211 | 19205 | 877 | 8.47 |
 | Qwen2.5 3B | InferFlux | 5 | 2592 | 2679 / 2680 / 2679 | 124 | 543 | 255 | 202.32 |
 | Qwen2.5 3B | llama-server | 5 | 2650 | 2688 / 2688 / 2688 | 125 | 711 | 421 | 192.82 |
 | Qwen2.5 3B | Ollama | 5 | 2679 | 2718 / 2718 / 2718 | 118 | 805 | 457 | 167.22 |
@@ -153,7 +164,7 @@ tokens/s (both passes), p95 seconds and additional peak GPU MiB. Host RSS is in 
 | Qwen4 35B-A3B | InferFlux | 103.61 (103.5 / 103.8) / 2.474 / 21321 | 45.21 (45.5 / 45.0) / 5.693 / 21356 | 18685 / 18738 | 512 / 512 |
 | Qwen4 35B-A3B | llama-server | 47.04 (40.2 / 53.8) / 6.361 / 21354 | 24.75 (24.6 / 24.9) / 10.383 / 21355 | 22515 / 24788 | 512 / 512 |
 | Qwen4 35B-A3B | Ollama | 45.72 (48.1 / 43.4) / 5.904 / 21298 | 26.10 (27.5 / 24.7) / 10.345 / 21299 | 22233 / 24459 | 512 / 512 |
-| Qwen4 35B-A3B | llama-server cache off | 97.75 (96.5 / 99.0) / 2.650 / 21372 | 37.06 (36.3 / 37.8) / 7.049 / 21407 | 20380 / 20389 | 512 / 512 |
+| Qwen4 35B-A3B | llama-server 0/0 | 97.75 (96.5 / 99.0) / 2.650 / 21372 | 37.06 (36.3 / 37.8) / 7.049 / 21407 | 20380 / 20389 | 512 / 512 |
 | Qwen2.5 3B | InferFlux | 382.62 (382.1 / 383.2) / 0.670 / 2684 | 168.85 (168.9 / 168.8) / 1.517 / 2692 | 545 / 576 | 512 / 512 |
 | Qwen2.5 3B | llama-server | 252.32 (255.6 / 249.1) / 1.026 / 2694 | 110.85 (103.3 / 118.3) / 2.475 / 2694 | 719 / 1222 | 512 / 512 |
 | Qwen2.5 3B | Ollama | 266.23 (262.5 / 270.0) / 0.975 / 2723 | 120.91 (121.0 / 120.8) / 2.119 / 2723 | 805 / 1296 | 512 / 512 |
@@ -588,7 +599,7 @@ latency. Each parenthesis contains the three pass rates.
 | R9700 · Qwen4 35B-A3B | InferFlux | 3.10 (2.88 / 3.26 / 3.15) | 4.828 | 2448 | 48/48 | 21281 | 19947 |
 | R9700 · Qwen4 35B-A3B | llama-server | 1.58 (1.35 / 1.61 / 1.78) | 10.356 | 2496 | 48/48 | 21364 | 28873 |
 | R9700 · Qwen4 35B-A3B | Ollama | 2.40 (2.27 / 2.44 / 2.48) | 6.4 | 2496 | 48/48 | 21291 | 28710 |
-| R9700 · Qwen4 35B-A3B | llama-server cache off | 4.49 (4.50 / 4.40 / 4.57) | 3.12 | 2496 | 48/48 | 21341 | 20303 |
+| R9700 · Qwen4 35B-A3B | llama-server 0/0 | 4.49 (4.50 / 4.40 / 4.57) | 3.12 | 2496 | 48/48 | 21341 | 20303 |
 | RTX 4000 Ada · Qwen2.5 3B | InferFlux | 4.40 (5.04 / 4.21 / 3.94) | 3.54 | 2906 | 27/48 | 2684 | 663 |
 | RTX 4000 Ada · Qwen2.5 3B | llama-server | 8.32 (7.33 / 8.31 / 9.31) | 1.597 | 2944 | 28/48 | 2692 | 1138 |
 | RTX 4000 Ada · Qwen2.5 3B | Ollama | 7.71 (8.27 / 7.89 / 6.98) | 1.475 | 2947 | 27/48 | 2688 | 1242 |
@@ -783,7 +794,7 @@ python3 scripts/benchmark_local_serving.py --engine inferflux --port 18937 \
 
 ### Standalone llama-server
 
-To repeat the cache-off control on Qwen4, add `--cache-ram 0 --ctx-checkpoints 0` and restart the server.
+To repeat the 0/0 control on Qwen4, add `--cache-ram 0 --ctx-checkpoints 0` and restart the server.
 
 Set `DEVICE` to `ROCm0` or `CUDA0` as listed by the server.
 

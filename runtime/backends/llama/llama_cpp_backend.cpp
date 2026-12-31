@@ -7,6 +7,7 @@
 #include "server/metrics/metrics.h"
 #include <cctype>
 
+#include "runtime/backends/llama/llama_batch_order.h"
 #include "runtime/backends/llama/llama_context_config.h"
 #include "runtime/backends/llama/llama_device_placement.h"
 #include <llama.h>
@@ -417,6 +418,7 @@ bool LlamaCppBackend::LoadModel(const std::filesystem::path &model_path,
     return false;
   }
 
+  ++checkpoint_epoch_;
   model_ =
       llama_model_load_from_file(model_path.string().c_str(), model_params);
   if (!model_) {
@@ -1125,6 +1127,50 @@ LlamaCppBackend::Prefill(const std::string &prompt, int sequence_id) {
   return result;
 }
 
+uint64_t LlamaCppBackend::PromptCheckpointEpoch() const {
+  BackendStateLock lock(backend_state_mutex_);
+  return checkpoint_epoch_;
+}
+
+bool LlamaCppBackend::RequiresPromptCheckpoint() const {
+  BackendStateLock lock(backend_state_mutex_);
+  return model_ &&
+         (llama_model_is_hybrid(model_) || llama_model_is_recurrent(model_));
+}
+
+bool LlamaCppBackend::SupportsInPlacePrefixReuse() const {
+  BackendStateLock lock(backend_state_mutex_);
+  // Sliding windows may already have discarded positions needed to replay.
+  return context_ && model_ && llama_model_n_swa(model_) == 0 &&
+         !RequiresPromptCheckpoint();
+}
+
+std::size_t LlamaCppBackend::PromptCheckpointSize(int sequence_id,
+                                                  int tokens) const {
+  BackendStateLock lock(backend_state_mutex_);
+  if (!context_ || tokens <= 0 ||
+      llama_memory_seq_pos_max(llama_get_memory(context_), sequence_id) !=
+          tokens - 1)
+    return 0;
+  return llama_state_seq_get_size(context_, sequence_id);
+}
+
+bool LlamaCppBackend::WritePromptCheckpoint(int sequence_id, uint8_t *data,
+                                            std::size_t size) {
+  BackendStateLock lock(backend_state_mutex_);
+  return context_ && data && size &&
+         llama_state_seq_get_data(context_, data, size, sequence_id) == size;
+}
+
+bool LlamaCppBackend::ReadPromptCheckpoint(int sequence_id, const uint8_t *data,
+                                           std::size_t size, int tokens) {
+  BackendStateLock lock(backend_state_mutex_);
+  return context_ && data && size && tokens > 0 &&
+         llama_state_seq_set_data(context_, data, size, sequence_id) == size &&
+         llama_memory_seq_pos_max(llama_get_memory(context_), sequence_id) ==
+             tokens - 1;
+}
+
 bool LlamaCppBackend::CopySequencePrefix(int src_seq, int dst_seq,
                                          int n_tokens) {
   BackendStateLock lock(backend_state_mutex_);
@@ -1536,11 +1582,14 @@ LlamaCppBackend::ExecuteUnifiedBatch(
     return results;
   }
 
-  llama_batch batch = llama_batch_init(total_tokens, 0, 1);
+  const auto order = LlamaDecodeOrder(inputs);
   std::vector<int> logit_indices(inputs.size(), -1);
+  llama_batch batch = llama_batch_init(total_tokens, 0, 1);
   int token_offset = 0;
 
-  for (std::size_t i = 0; i < inputs.size(); ++i) {
+  // Only the physical rows move. Index logits and sample in request order.
+  for (std::size_t row = 0; row < inputs.size(); ++row) {
+    const auto i = order.empty() ? row : order[row];
     const auto &inp = inputs[i];
     if (inp.tokens.empty())
       continue;
@@ -1691,6 +1740,12 @@ bool LlamaCppBackend::TruncateSequence(int sequence_id, int keep_from) {
   if (keep_from <= 0) {
     llama_memory_seq_rm(mem, seq, -1, -1);
     return true;
+  }
+  if (SupportsInPlacePrefixReuse() &&
+      (llama_memory_seq_pos_min(mem, seq) != 0 ||
+       llama_memory_seq_pos_max(mem, seq) < keep_from - 1)) {
+    llama_memory_seq_rm(mem, seq, -1, -1);
+    return false;
   }
   if (llama_memory_seq_rm(mem, seq, static_cast<llama_pos>(keep_from),
                           static_cast<llama_pos>(-1))) {

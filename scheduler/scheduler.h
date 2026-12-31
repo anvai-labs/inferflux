@@ -6,6 +6,7 @@
 #include "runtime/disaggregated/kv_channel.h"
 #include "runtime/kv_cache/paged_kv_cache.h"
 #include "runtime/logprob.h"
+#include "runtime/prefix_cache/prompt_checkpoint.h"
 #include "runtime/prefix_cache/radix_prefix_cache.h"
 #include "runtime/scheduler/sequence_slot_manager.h"
 #include "runtime/speculative/speculative_decoder.h"
@@ -91,6 +92,8 @@ public:
     int chunked_prefill_tokens{512};
     double mixed_prefill_budget_ratio{1.0};
     SessionHandleConfig session_handles{};
+    std::size_t prefix_checkpoint_mib{0};
+    bool adaptive_prefix_retention{false};
     // Optional metrics registry for dependency injection.
     // nullptr (default) falls back to GlobalMetrics().
     MetricsRegistry *metrics{nullptr};
@@ -136,6 +139,7 @@ public:
   PagedKVCache *Cache() const { return cache_.get(); }
   bool SessionHandlesEnabled() const { return config_.session_handles.enabled; }
   bool PrefixReuseEnabled() const;
+  PrefixPolicyStatus PrefixCacheStatus() const;
 
   // Sequence slot allocator for §2.5 phased prefill/decode.
   // Slots are borrowed during Prefill() and returned after full request
@@ -291,6 +295,7 @@ private:
   FairnessConfig fairness_config_;
   DisaggregatedConfig disagg_config_;
   Config config_;
+  PromptCheckpointCache checkpoints_;
   std::unique_ptr<IBatchSelectionPolicy> batch_policy_;
   MetricsRegistry *metrics_; // Non-owning; defaults to &GlobalMetrics().
   mutable std::mutex model_selection_options_mutex_;
