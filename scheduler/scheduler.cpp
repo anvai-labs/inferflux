@@ -2530,21 +2530,12 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
                 ? (total_blocks_needed - warm_blocks)
                 : 0;
 
+        // Selected rows can finish without another queue visit to restore
+        // swapped pages. Keep their references intact, including shared
+        // prefixes. A reservation miss uses individual generation below.
         std::vector<int> new_blocks;
-        if (cache_) {
+        if (cache_)
           new_blocks = cache_->TryReserveBlocks(new_blocks_needed);
-          if (new_blocks_needed && new_blocks.empty()) {
-            // Only preempt another row after exhausting the page budget.
-            for (auto it = selection.pending.rbegin();
-                 it != selection.pending.rend(); ++it) {
-              auto &victim = *it;
-              if (victim != pending && TrySwapOut(victim->inference)) {
-                new_blocks = cache_->TryReserveBlocks(new_blocks_needed);
-                break;
-              }
-            }
-          }
-        }
 
         uint64_t seq_generation =
             reused_session_state ? cached_seq_generation : 0;
@@ -3866,22 +3857,6 @@ bool Scheduler::TrySwapIn(InferenceRequest &inf) {
     inf.block_table = std::move(target_blocks);
     inf.swapped_host_handles.clear();
     inf.is_swapped = false;
-    return true;
-  } catch (const std::exception &) {
-    return false;
-  }
-}
-
-bool Scheduler::TrySwapOut(InferenceRequest &inf) {
-  if (inf.is_swapped || inf.block_table.empty() || !cache_)
-    return false;
-
-  try {
-    inf.swapped_host_handles = cache_->SwapOut(inf.block_table);
-    inf.block_table.clear();
-    inf.is_swapped = true;
-    metrics_->RecordFairnessPreemption(
-        inf.fairness.priority_level); // Reuse preemption metric for swap
     return true;
   } catch (const std::exception &) {
     return false;

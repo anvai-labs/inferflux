@@ -3638,7 +3638,7 @@ struct LocalBatchFixture {
 };
 } // namespace
 
-TEST_CASE("Longer prompts grow host pages before preempting an active peer",
+TEST_CASE("Longer prompts grow host pages to keep both rows active",
           "[scheduler][local_batch][page_growth]") {
   LocalBatchFixture f(false, 2, false, 16384, 0, 0, 2, false, 0, false, 512, 8);
   auto first = f.add(1, "first", 3);
@@ -3653,6 +3653,25 @@ TEST_CASE("Longer prompts grow host pages before preempting an active peer",
   CHECK(active == 8);
   CHECK(f.cache->NumFreeBlocks() == 8);
   CHECK(f.cache->NumAvailableHostBlocks() == 16);
+}
+
+TEST_CASE("A full page pool keeps selected rows resident across waves",
+          "[scheduler][local_batch][page_growth][page_pressure]") {
+  // Each 40-token prompt needs four pages. The first row finishes without
+  // requeueing, so only the second row should use individual generation.
+  LocalBatchFixture f(false, 2, false, 16384, 0, 0, 2, false, 0, false, 512, 4);
+  for (int wave = 0; wave < 3; ++wave) {
+    CAPTURE(wave);
+    auto first = f.add(2 * wave + 1, "first", 3);
+    auto second = f.add(2 * wave + 2, "second", 3);
+    f.run();
+    CHECK(first.get().completion == "xxx");
+    CHECK(second.get().completion == "x");
+    CHECK(f.backend->generate_calls == wave + 1);
+    CHECK(f.cache->NumFreeBlocks() == 4);
+    CHECK(f.cache->NumAvailableHostBlocks() == 8);
+    CHECK(f.scheduler->SlotManager()->GetFreeSlotCount() == 2);
+  }
 }
 
 TEST_CASE("Local phased batches publish shorter replies before the next decode",

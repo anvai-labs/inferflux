@@ -255,9 +255,8 @@ private:
   };
   BatchSelection BuildBatchLocked(const RefillBudget *refill = nullptr);
 
-  // Swapping logic (§P1c).
+  // Restore queued requests that already carry host handles.
   bool TrySwapIn(InferenceRequest &inf);
-  bool TrySwapOut(InferenceRequest &inf);
 
   SimpleTokenizer &tokenizer_;
   std::shared_ptr<CPUDeviceContext> device_;
