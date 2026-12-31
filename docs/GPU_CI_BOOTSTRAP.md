@@ -77,6 +77,7 @@ from the runner's environment (2026-10-23: a default-PATH unit failed its
 mixed configure with `No CMAKE_CUDA_COMPILER could be found`):
 
 ```bash
+cd /home/vsingh/actions-runner-inferflux-gpu
 systemd-run --user --unit=inferflux-gpu-runner \
   --working-directory=/home/vsingh/actions-runner-inferflux-gpu \
   --setenv=PATH=/usr/lib/wsl/lib:/usr/local/cuda/bin:/opt/rocm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
@@ -90,7 +91,7 @@ still exists (for example after a manual stop), start it again with
 online before enabling a gate:
 
 ```bash
-gh api orgs/anvai-labs/actions/runners/9054 \
+gh api orgs/anvai-labs/actions/runners/28012 \
   --jq '{name,status,busy,labels:[.labels[].name]}'
 ```
 
@@ -116,7 +117,12 @@ Never stop or reconfigure serving Qwen 8080 just to free a test port. Separately
 authorized GPU-memory maintenance must use the service manager, preserve rollback
 and persisted cache, and verify readiness after recovery.
 
-Do not rerun `config.sh` during ordinary startup. Recovery registration requires
+Do not rerun `config.sh` during ordinary startup. If the listener reports
+that GitHub deleted its registration, confirm the group is empty and the
+old listener has stopped before recovering the same host. Check that the
+group still allows only the trusted workflow on main. After recovery,
+verify the new ID and labels in the group, then update the status command
+here and in `AGENTS.md`. Recovery registration requires
 a fresh token from `POST /orgs/anvai-labs/actions/runners/registration-token`
 and these values: group `inferflux-gpu-trusted-staging`, name
 `aiserver1-dual-gpu`, and labels
