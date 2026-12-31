@@ -14,6 +14,7 @@ import socket
 import threading
 from collections import deque
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.dirname(__file__))
 from process_helper import start_server_process, stop_server_process
@@ -24,6 +25,142 @@ SERVER_FAIL_PORT = SERVER_PORT + 1
 SERVER_STRICT_PORT = SERVER_PORT + 2
 SERVER_BIN = os.environ.get("INFERFLUX_SERVER_BIN", "./build/inferfluxd")
 INFERCTL_BIN = os.environ.get("INFERCTL_BIN", "./build/inferctl")
+
+
+class InferctlGenerationTests(unittest.TestCase):
+    """Exercise both overload responses without requiring a real GPU slot."""
+
+    def setUp(self):
+        self.requests = []
+        requests = self.requests
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                request = json.loads(
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                )
+                requests.append(request)
+                prompt = request["messages"][-1]["content"]
+                stream = request["stream"] and prompt != "reject"
+                error = prompt in ("overload", "reject")
+                if error:
+                    payload = {
+                        "error": {
+                            "code": "sequence_overloaded",
+                            "message": "sequence_overloaded",
+                            "type": "inferflux_error",
+                        }
+                    }
+                else:
+                    key = "delta" if stream else "message"
+                    payload = {"choices": [{key: {"content": "reply"}}]}
+                body = json.dumps(payload)
+                if stream:
+                    body = f"data: {body}\n\n"
+                    if prompt != "truncated":
+                        body += "data: [DONE]\n\n"
+                self.send_response(503 if error and not stream else 200)
+                self.send_header(
+                    "Content-Type",
+                    "text/event-stream" if stream else "application/json",
+                )
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+        server = HTTPServer((SERVER_HOST, 0), Handler)
+        self.addCleanup(server.server_close)
+        self.port = server.server_port
+        thread = threading.Thread(
+            target=server.serve_forever, args=(0.01,), daemon=True
+        )
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+
+    def run_cli(self, command, prompt, stream, interactive=False):
+        args = [INFERCTL_BIN, command, "--host", SERVER_HOST, "--port", str(self.port)]
+        args.extend(["--api-key", "dev-key-123"])
+        if stream:
+            args.append("--stream")
+        if interactive:
+            args.append("--interactive")
+        elif command == "chat":
+            args.extend(["--message", f"user:{prompt}"])
+        else:
+            args.extend(["--prompt", prompt])
+        return subprocess.run(
+            args,
+            input=prompt if interactive else None,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+
+    def test_generation_exit_status_and_output(self):
+        for command in ("chat", "completion"):
+            for stream in (True, False):
+                with self.subTest(command=command, stream=stream):
+                    good = self.run_cli(command, "hello", stream)
+                    self.assertEqual(good.returncode, 0, good.stderr)
+                    if stream:
+                        self.assertEqual(good.stdout.strip(), "reply")
+                    else:
+                        self.assertEqual(
+                            json.loads(good.stdout)["choices"][0]["message"]["content"],
+                            "reply",
+                        )
+                    bad = self.run_cli(command, "overload", stream)
+                    self.assertEqual(bad.returncode, 1)
+                    if stream:
+                        self.assertIn("sequence_overloaded", bad.stderr)
+                        self.assertFalse(bad.stdout.strip())
+                    else:
+                        self.assertEqual(
+                            json.loads(bad.stdout)["error"]["code"],
+                            "sequence_overloaded",
+                        )
+
+    def test_stream_rejection_and_early_disconnect(self):
+        for prompt, detail in (
+            ("reject", "sequence_overloaded"),
+            ("truncated", "[DONE]"),
+        ):
+            with self.subTest(prompt=prompt):
+                result = self.run_cli("chat", prompt, stream=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(detail, result.stderr)
+
+    def test_interactive_success(self):
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                result = self.run_cli(
+                    "chat", "hello\n/exit\n", stream, interactive=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.count("reply"), 1)
+
+    def test_interactive_history_skips_failed_turns(self):
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                result = self.run_cli(
+                    "chat", "first\noverload\nnext\n/exit\n", stream, interactive=True
+                )
+                self.assertEqual(
+                    self.requests[-1]["messages"],
+                    [
+                        {"role": "user", "content": "first"},
+                        {"role": "assistant", "content": "reply"},
+                        {"role": "user", "content": "next"},
+                    ],
+                )
+                self.assertEqual(result.stdout.count("reply"), 2)
+                self.assertIn("sequence_overloaded", result.stderr)
+                self.assertEqual(result.returncode, 1)
+
 
 class StubIntegrationTests(unittest.TestCase):
     @classmethod

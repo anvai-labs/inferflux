@@ -649,8 +649,9 @@ void PrintUsage() {
          "(GET /v1/models/{id}); requires 'read' scope.\n";
 }
 
-bool ProcessStreamChunks(std::string &buffer, std::string *accumulated) {
-  bool done = false;
+enum class StreamState { kPending, kDone, kError };
+
+StreamState ProcessStreamChunks(std::string &buffer, std::string *accumulated) {
   while (true) {
     auto data_pos = buffer.find("data:");
     if (data_pos == std::string::npos) {
@@ -665,11 +666,14 @@ bool ProcessStreamChunks(std::string &buffer, std::string *accumulated) {
         Trim(buffer.substr(data_pos + 5, end_pos - (data_pos + 5)));
     buffer.erase(0, end_pos + 2);
     if (chunk == "[DONE]") {
-      done = true;
-      break;
+      return StreamState::kDone;
     }
     try {
       auto j = json::parse(chunk);
+      if (j.contains("error")) {
+        std::cerr << "inferctl: " << chunk << '\n';
+        return StreamState::kError;
+      }
       if (j.contains("choices") && j["choices"].is_array() &&
           !j["choices"].empty()) {
         auto &delta = j["choices"][0];
@@ -684,7 +688,7 @@ bool ProcessStreamChunks(std::string &buffer, std::string *accumulated) {
     } catch (const json::exception &) {
     }
   }
-  return done;
+  return StreamState::kPending;
 }
 
 bool ReceiveStream(inferflux::HttpClient &client,
@@ -693,32 +697,49 @@ bool ReceiveStream(inferflux::HttpClient &client,
   std::string buffer;
   char temp[4096];
   ssize_t read_bytes = 0;
-  bool headers_done = false;
+  int status = 0;
+  StreamState state = StreamState::kPending;
   while ((read_bytes = client.RecvRaw(conn, temp, sizeof(temp))) > 0) {
     buffer.append(temp, temp + read_bytes);
-    if (!headers_done) {
+    if (!status) {
       auto header_end = buffer.find("\r\n\r\n");
-      if (header_end != std::string::npos) {
-        headers_done = true;
-        buffer.erase(0, header_end + 4);
-      } else {
+      if (header_end == std::string::npos) {
         continue;
       }
+      std::istringstream headers(buffer.substr(0, header_end));
+      std::string version;
+      if (!(headers >> version >> status) || status == 0) {
+        break;
+      }
+      buffer.erase(0, header_end + 4);
     }
-    if (ProcessStreamChunks(buffer, accumulated)) {
+    // A rejection before streaming returns an ordinary HTTP error body.
+    if (!IsHttpSuccess(status)) {
+      continue;
+    }
+    state = ProcessStreamChunks(buffer, accumulated);
+    if (state != StreamState::kPending) {
       break;
     }
   }
-  std::cout << std::endl;
   client.CloseRaw(conn);
-  return true;
+  if (!status) {
+    std::cerr << "inferctl: missing or invalid HTTP response\n";
+  } else if (!IsHttpSuccess(status)) {
+    std::cerr << "inferctl: HTTP " << status << ": " << buffer << '\n';
+  } else if (state == StreamState::kPending) {
+    std::cerr << "inferctl: stream ended before [DONE]\n";
+  }
+  std::cout << std::endl;
+  return state == StreamState::kDone;
 }
 
-void InteractiveChat(const std::string &host, int port,
-                     const std::string &api_key, const std::string &model,
-                     int max_tokens, bool stream) {
+int InteractiveChat(const std::string &host, int port,
+                    const std::string &api_key, const std::string &model,
+                    int max_tokens, bool stream) {
   inferflux::HttpClient client;
   std::vector<ChatMessage> history;
+  int exit_code = 0;
   std::cout << "Interactive chat session. Type /exit to quit." << std::endl;
   std::string line;
   while (true) {
@@ -739,9 +760,20 @@ void InteractiveChat(const std::string &host, int port,
     if (stream) {
       auto conn =
           client.SendRaw("POST", url, payload.dump(), AuthHeaders(api_key));
-      ReceiveStream(client, conn, &assistant);
+      if (!ReceiveStream(client, conn, &assistant)) {
+        history.pop_back();
+        exit_code = 1;
+        continue;
+      }
     } else {
       auto resp = client.Post(url, payload.dump(), AuthHeaders(api_key));
+      if (!IsHttpSuccess(resp.status)) {
+        std::cerr << "inferctl: HTTP " << resp.status << ": " << resp.body
+                  << '\n';
+        history.pop_back();
+        exit_code = 1;
+        continue;
+      }
       try {
         auto j = json::parse(resp.body);
         if (j.contains("choices") && j["choices"].is_array() &&
@@ -759,6 +791,7 @@ void InteractiveChat(const std::string &host, int port,
     }
     history.push_back({"assistant", assistant});
   }
+  return exit_code;
 }
 
 bool ResolveBestGguf(inferflux::HttpClient &client, const std::string &repo,
@@ -2680,30 +2713,19 @@ int main(int argc, char **argv) {
       }
       return 0;
     }
-    if (command == "completion") {
-      if (prompt.empty()) {
-        std::cerr << "--prompt is required" << std::endl;
-        return 1;
+    if (command == "chat" || command == "completion") {
+      if (command == "chat" && interactive_mode) {
+        return InteractiveChat(host, port, api_key, model, max_tokens,
+                               stream_mode);
       }
-      // Use /v1/chat/completions (the legacy /v1/completions is deprecated).
-      std::vector<ChatMessage> msgs{{"user", prompt}};
-      auto payload = BuildChatPayload(msgs, model, max_tokens, stream_mode);
-      std::string url = BuildUrl(host, port, "/v1/chat/completions");
-      if (stream_mode) {
-        auto conn = client.SendRaw("POST", url, payload.dump(), headers);
-        ReceiveStream(client, conn, nullptr);
-      } else {
-        auto resp = client.Post(url, payload.dump(), headers);
-        std::cout << resp.body << std::endl;
-      }
-      return 0;
-    }
-    if (command == "chat") {
-      if (interactive_mode) {
-        InteractiveChat(host, port, api_key, model, max_tokens, stream_mode);
-        return 0;
-      }
-      if (chat_messages.empty()) {
+      if (command == "completion") {
+        if (prompt.empty()) {
+          std::cerr << "--prompt is required" << std::endl;
+          return 1;
+        }
+        // Use /v1/chat/completions (the legacy /v1/completions is deprecated).
+        chat_messages = {{"user", prompt}};
+      } else if (chat_messages.empty()) {
         if (prompt.empty()) {
           std::cerr << "Provide at least one --message role:text or --prompt"
                     << std::endl;
@@ -2716,12 +2738,10 @@ int main(int argc, char **argv) {
       std::string url = BuildUrl(host, port, "/v1/chat/completions");
       if (stream_mode) {
         auto conn = client.SendRaw("POST", url, payload.dump(), headers);
-        ReceiveStream(client, conn, nullptr);
-      } else {
-        auto resp = client.Post(url, payload.dump(), headers);
-        std::cout << resp.body << std::endl;
+        return ReceiveStream(client, conn, nullptr) ? 0 : 1;
       }
-      return 0;
+      return PrintJsonResponseAndReturn(
+          client.Post(url, payload.dump(), headers));
     }
   } catch (const std::exception &ex) {
     std::cerr << "inferctl error: " << ex.what() << std::endl;
