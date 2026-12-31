@@ -280,10 +280,7 @@ TEST_CASE("MlxTokenizer load Metaspace tokenizer", "[mlx_tokenizer]") {
   fs::remove_all(dir);
 }
 
-TEST_CASE("HF tokenizer preserves SentencePiece normalization, byte fallback "
-          "and streamed word boundaries",
-          "[mlx_tokenizer][hf_normalizer]") {
-  const auto dir = fs::temp_directory_path() / "ifx_tok_normalizer";
+static void WriteSentencePieceTokenizer(const fs::path &dir) {
   WriteMetaspaceTokenizer(dir);
   WriteTokenizerConfig(dir);
   const auto path = dir / "tokenizer.json";
@@ -298,6 +295,30 @@ TEST_CASE("HF tokenizer preserves SentencePiece normalization, byte fallback "
   data["model"]["vocab"]["<0xC3>"] = 23;
   data["model"]["vocab"]["<0xA9>"] = 24;
   std::ofstream(path) << data.dump();
+}
+
+TEST_CASE("MLX generated pieces preserve word boundaries after a prompt",
+          "[mlx_tokenizer][mlx_generated_piece]") {
+  const auto dir = fs::temp_directory_path() / "ifx_tok_generated_piece";
+  WriteSentencePieceTokenizer(dir);
+  MlxTokenizer tok;
+  REQUIRE(tok.Load(dir));
+
+  // Only whole-sequence decoding removes the synthetic prefix. Each
+  // generated token continues the prompt, including the first sampled word.
+  CHECK(tok.Decode({16, 21}) == "hello world");
+  std::string text = "Prompt:";
+  for (int32_t id : {16, 21, 3, 11, 2})
+    text += tok.DecodeGeneratedPiece(id);
+  CHECK(text == "Prompt: hello world !");
+  fs::remove_all(dir);
+}
+
+TEST_CASE("HF tokenizer preserves SentencePiece normalization, byte fallback "
+          "and streamed word boundaries",
+          "[mlx_tokenizer][hf_normalizer]") {
+  const auto dir = fs::temp_directory_path() / "ifx_tok_normalizer";
+  WriteSentencePieceTokenizer(dir);
   HFTokenizer tok;
   REQUIRE(tok.Load(dir.string()));
   CHECK(tok.Tokenize("hello world", false) == std::vector<int>{16, 21});
