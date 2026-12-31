@@ -202,6 +202,17 @@ When `INFERFLUX_ADMISSION_FAIL_CLOSED_ON_DISAGG_DEGRADED=true`, generation endpo
 |---|---|---|
 | `/v1/completions`, `/v1/chat/completions` | `503` | `{"error":"distributed_kv_transport_degraded"}` |
 
+### Sequence overload
+
+Individual llama.cpp generation needs sequence zero. If a paused request
+or retained session owns that slot, `/v1/completions` and
+`/v1/chat/completions` report `error.code=sequence_overloaded`.
+Buffered requests receive HTTP 503, including multi-choice requests if
+any candidate encounters this error. An open SSE stream sends the JSON
+error in a `data:` frame followed by `[DONE]`. Retry with backoff. If this
+recurs, check slot capacity, retained sessions and the
+[scheduler page limit](CONFIG_REFERENCE.md#kv-cache).
+
 ## 6) Model Identity Contract
 
 `GET /v1/models` and `GET /v1/models/{id}` include backend identity metadata for

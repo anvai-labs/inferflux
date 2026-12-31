@@ -151,7 +151,8 @@ public:
   // can tell a bystander eviction from the loss of their matched donor.
   int AllocSeqSlot(int64_t request_id = -1, uint64_t *generation_out = nullptr,
                    int sequence_capacity = 0, int *evicted_sequences = nullptr,
-                   std::vector<int> *retired_sequence_ids = nullptr);
+                   std::vector<int> *retired_sequence_ids = nullptr,
+                   const BackendInterface *backend = nullptr);
   void FreeSeqSlot(int slot, uint64_t generation = 0,
                    std::shared_ptr<LlamaCppBackend> backend = nullptr);
 
@@ -287,6 +288,8 @@ private:
   std::vector<std::thread> decode_workers_;
   bool use_decode_workers_{false};
   std::atomic<bool> stop_{false};
+  // The executor borrows the same slot pool for standalone generation.
+  std::unique_ptr<scheduler::SequenceSlotManager> slot_manager_;
   std::unique_ptr<BatchExecutor> executor_;
   std::atomic<uint64_t> next_batch_id_{0};
   std::atomic<uint64_t> next_sequence_{0};
@@ -303,8 +306,6 @@ private:
   std::atomic<int> live_decode_workers_{
       0}; // live thread count; 0 = no pool or all exited
 
-  // Universal sequence slot manager for KV cache tracking across both backends.
-  std::unique_ptr<scheduler::SequenceSlotManager> slot_manager_;
   std::mutex deferred_sequence_retirements_mutex_;
   std::vector<DeferredSequenceRetirement> deferred_sequence_retirements_;
   std::unique_ptr<scheduler::SessionHandleManager> session_handle_manager_;

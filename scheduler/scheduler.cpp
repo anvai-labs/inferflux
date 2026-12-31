@@ -864,13 +864,11 @@ Scheduler::Scheduler(SimpleTokenizer &tokenizer,
   tuning.decode_burst_tokens = config_.decode_burst_tokens;
   tuning.chunked_prefill_tokens = config_.chunked_prefill_tokens;
   tuning.mixed_prefill_budget_ratio = config_.mixed_prefill_budget_ratio;
-  executor_ = std::make_unique<BatchExecutor>(&tokenizer_, device_, cache_,
-                                              router_, speculative_decoder_,
-                                              tuning, metrics_, prefix_cache_);
-
-  // Initialize sequence slot manager for universal KV cache tracking.
   slot_manager_ =
       std::make_unique<scheduler::SequenceSlotManager>(slot_capacity);
+  executor_ = std::make_unique<BatchExecutor>(
+      &tokenizer_, device_, cache_, router_, speculative_decoder_, tuning,
+      metrics_, prefix_cache_, slot_manager_.get());
 
   // Enable decode worker pool when a positive pool size is configured.
   // With use_decode_workers_=true, ProcessBatch only runs Prefill and
@@ -1358,7 +1356,8 @@ void Scheduler::DecodeWorkerLoop() {
                   uint64_t seq_generation = 0;
                   int seq_id = AllocSeqSlot(
                       static_cast<int64_t>(pending->sequence), &seq_generation,
-                      pending->resolved_backend->SequenceCapacity());
+                      pending->resolved_backend->SequenceCapacity(), nullptr,
+                      nullptr, pending->resolved_backend.get());
                   if (seq_id >= 0) {
                     if (pending->resolved_backend->HydrateSequence(
                             seq_id, pkt->kv_blob)) {
@@ -2516,6 +2515,7 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
                 std::to_string(kv_max_seq) +
                 " tokens (raise INFERFLUX_CUDA_KV_MAX_SEQ for long-context "
                 "workloads, or reduce max_tokens)";
+            FinalizeSessionLease(pending.get(), false);
             pending->promise.set_value(std::move(overflow));
             continue;
           }
@@ -2571,7 +2571,8 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
             resident_prefix
                 ? cached_seq_id
                 : AllocSeqSlot(request_id, &seq_generation, capacity,
-                               &evicted_sequences, &retired_donor_sequences);
+                               &evicted_sequences, &retired_donor_sequences,
+                               pending->resolved_backend.get());
         // Give slots back to admission after a cold, saturated wave. A
         // useful prefix, a single request or a batch with spare capacity
         // still seeds the cache. The next wave can donate again.
@@ -3444,7 +3445,8 @@ void Scheduler::ApplyFairness(BatchSelection *selection) {
 
 int Scheduler::AllocSeqSlot(int64_t request_id, uint64_t *generation_out,
                             int sequence_capacity, int *evicted_sequences,
-                            std::vector<int> *retired_sequence_ids) {
+                            std::vector<int> *retired_sequence_ids,
+                            const BackendInterface *backend) {
   if (evicted_sequences) {
     *evicted_sequences = 0;
   }
@@ -3452,7 +3454,8 @@ int Scheduler::AllocSeqSlot(int64_t request_id, uint64_t *generation_out,
   if (!slot_manager_) {
     return -1;
   }
-  auto lease = slot_manager_->AcquireLease(request_id, sequence_capacity);
+  auto lease =
+      slot_manager_->AcquireLease(request_id, sequence_capacity, backend);
   if (!lease && prefix_cache_) {
     // Slot pressure: every slot is held by a warm radix donation. Retire the
     // LRU donated sequence (the eviction callback clears its backend KV and
@@ -3470,7 +3473,8 @@ int Scheduler::AllocSeqSlot(int64_t request_id, uint64_t *generation_out,
       if (retired_sequence_ids) {
         retired_sequence_ids->push_back(retired_donor);
       }
-      lease = slot_manager_->AcquireLease(request_id, sequence_capacity);
+      lease =
+          slot_manager_->AcquireLease(request_id, sequence_capacity, backend);
     }
   }
   if (!lease) {

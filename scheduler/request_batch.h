@@ -70,6 +70,7 @@ struct InferenceResult {
     int accepted_chunks{0};
     int reused_tokens{0};
   } speculative;
+  bool sequence_overloaded{false};
 };
 
 inline bool IsBackendEmptyResponse(std::string_view text) {

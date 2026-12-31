@@ -275,6 +275,70 @@ TEST_CASE(
   REQUIRE(finish_frames == 1);
 }
 
+TEST_CASE(
+    "Busy sequence zero returns an overload error instead of a completion",
+    "[http_server][page_pressure][completion_wire]") {
+  class BusyBackend final : public LlamaCppBackend {
+  public:
+    bool IsReady() const override { return true; }
+    int SequenceCapacity() const override { return 1; }
+    int TokenCount(const std::string &) const override { return 1; }
+    std::vector<int> TokenizeForCache(const std::string &) const override {
+      return {1};
+    }
+  };
+  const auto mode = GENERATE(0, 1, 2); // buffered, streaming, multiple choices
+  CAPTURE(mode);
+  SimpleTokenizer tokenizer;
+  ModelInfo info;
+  info.id = "busy";
+  info.ready = true;
+  auto router = std::make_shared<SingleModelRouter>(
+      std::make_shared<BusyBackend>(), info);
+  MetricsRegistry metrics;
+  Scheduler scheduler(tokenizer, std::make_shared<CPUDeviceContext>(), nullptr,
+                      router);
+  auto lease = scheduler.SlotManager()->AcquireLease(42, 1);
+  REQUIRE(lease);
+  auto auth = std::make_shared<ApiKeyAuth>();
+  auth->AddKey("test-key", {"generate"});
+  HttpServer server("127.0.0.1", 0, &scheduler, auth, &metrics, nullptr,
+                    nullptr, nullptr, nullptr, nullptr, nullptr,
+                    HttpServer::TlsConfig{}, 1);
+  server.SetModelReady(true);
+  const auto body = json{{"model", "busy"},
+                         {"prompt", "hello"},
+                         {"stream", mode == 1},
+                         {"n", mode == 2 ? 2 : 1}}
+                        .dump();
+  const auto request =
+      "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+      "Authorization: Bearer test-key\r\nContent-Type: application/json\r\n"
+      "Connection: close\r\nContent-Length: " +
+      std::to_string(body.size()) + "\r\n\r\n" + body;
+  int fds[2];
+  REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  REQUIRE(::write(fds[0], request.data(), request.size()) ==
+          static_cast<ssize_t>(request.size()));
+  REQUIRE(::shutdown(fds[0], SHUT_WR) == 0);
+  HttpServer::ClientSession session;
+  session.fd = fds[1];
+  server.HandleClient(session);
+  ::close(fds[1]);
+  const auto response = ReadAll(fds[0]);
+  ::close(fds[0]);
+  INFO(response);
+  REQUIRE(scheduler.SlotManager()->ReleaseLease(*lease));
+  CHECK(response.find(R"("code":"sequence_overloaded")") != std::string::npos);
+  CHECK(response.find("\"choices\"") == std::string::npos);
+  if (mode == 1) {
+    CHECK(response.find("HTTP/1.1 200") == 0);
+    CHECK(response.find("data: [DONE]") != std::string::npos);
+  } else {
+    CHECK(response.find("HTTP/1.1 503") == 0);
+  }
+}
+
 TEST_CASE("HttpServer model endpoints expose effective runtime policy",
           "[http_server][model_identity]") {
   SimpleTokenizer tokenizer;

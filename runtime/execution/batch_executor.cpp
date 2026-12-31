@@ -455,13 +455,14 @@ BatchExecutor::BatchExecutor(
     std::shared_ptr<PagedKVCache> cache, std::shared_ptr<ModelRouter> router,
     std::shared_ptr<SpeculativeDecoder> speculative_decoder,
     UnifiedBatchTuning tuning, MetricsRegistry *metrics,
-    std::shared_ptr<RadixPrefixCache> prefix_cache)
+    std::shared_ptr<RadixPrefixCache> prefix_cache,
+    scheduler::SequenceSlotManager *slots)
     : tokenizer_(tokenizer), device_(std::move(device)),
       cache_(std::move(cache)), router_(std::move(router)),
       speculative_decoder_(std::move(speculative_decoder)),
       tuning_(NormalizeUnifiedBatchTuning(tuning)),
       metrics_(metrics ? *metrics : GlobalMetrics()),
-      prefix_cache_(std::move(prefix_cache)) {}
+      prefix_cache_(std::move(prefix_cache)), slots_(slots) {}
 
 std::vector<InferenceResult> BatchExecutor::ExecuteBatch(
     const RequestBatch &batch,
@@ -816,12 +817,33 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
     }
   }
 
-  // Full generation (including image and speculative fallback) writes
-  // sequence zero independently of the scheduler's lease pool.
-  if (prefix_cache_ && backend_ready &&
+  // Generate clears sequence zero. A yielded row or a retained session
+  // can still own it after the other rows in this batch have returned.
+  struct FallbackLease {
+    scheduler::SequenceSlotManager *slots;
+    const BackendInterface *owner{nullptr};
+    ~FallbackLease() {
+      if (owner)
+        slots->EndStandalone(owner);
+    }
+  } fallback{slots_};
+  if (backend_ready &&
       (inference.n_past < 0 || inference.sequence_id < 0 ||
-       (speculative_decoder_ && speculative_decoder_->Enabled())))
-    prefix_cache_->EvictSequence(backend.get(), 0);
+       (speculative_decoder_ && speculative_decoder_->Enabled()))) {
+    if (prefix_cache_)
+      prefix_cache_->EvictSequence(backend.get(), 0);
+    if (slots_ && inference.sequence_id != 0 &&
+        dynamic_cast<LlamaCppBackend *>(backend.get())) {
+      if (!slots_->TryBeginStandalone(backend.get())) {
+        inference.phase = RequestPhase::kAborted;
+        response.no_backend = true;
+        response.sequence_overloaded = true;
+        response.completion = "sequence_overloaded";
+        return outcome;
+      }
+      fallback.owner = backend.get();
+    }
+  }
 
   int kv_page = -1;
   if (cache_) {

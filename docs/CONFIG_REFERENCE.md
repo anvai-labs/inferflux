@@ -485,8 +485,9 @@ prefixes and other active requests. The eight-client tests reached
 585 pages with one incoming reservation before prefix retirement.
 The scheduler first uses free pages,
 then grows by the shortfall if the entire request fits under the ceiling.
-If the reservation still fails, the request runs individually. Rows
-already selected for the batch keep their pages until they finish.
+If the reservation still fails, the scheduler tries individual generation.
+Rows already selected keep their pages. When sequence zero is busy,
+llama.cpp fallback can return [`sequence_overloaded`](API_SURFACE.md#sequence-overload).
 
 Each primary page holds 16 KiB of host data when allocated. At 1,024
 pages that is up to 16 MiB of primary data. Swap storage, bookkeeping

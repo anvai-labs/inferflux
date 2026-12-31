@@ -56,7 +56,8 @@ public:
                 std::shared_ptr<ModelRouter> router,
                 std::shared_ptr<SpeculativeDecoder> speculative_decoder,
                 UnifiedBatchTuning tuning, MetricsRegistry *metrics = nullptr,
-                std::shared_ptr<RadixPrefixCache> prefix_cache = nullptr);
+                std::shared_ptr<RadixPrefixCache> prefix_cache = nullptr,
+                scheduler::SequenceSlotManager *slots = nullptr);
 
   std::vector<InferenceResult> ExecuteBatch(
       const RequestBatch &batch,
@@ -129,6 +130,7 @@ private:
   UnifiedBatchTuning tuning_;
   MetricsRegistry &metrics_;
   std::shared_ptr<RadixPrefixCache> prefix_cache_;
+  scheduler::SequenceSlotManager *slots_; // Owned by the scheduler.
 };
 
 } // namespace inferflux

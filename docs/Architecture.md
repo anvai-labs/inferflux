@@ -83,7 +83,9 @@ flowchart TD
     W --> G{"Sequence slot and scheduler pages available?"}
     V -->|Yes| G
     G -->|Yes| P["Reserve resources and prefill prompts"]
-    G -->|No| H["Release partial reservations and use individual generation"]
+    G -->|No| H{"Can fallback reserve sequence zero?"}
+    H -->|Yes| I["Run individually and release the lease"]
+    H -->|No| J["Return sequence_overloaded"]
     P --> D["Run one decode step on the active rows"]
     D --> F{"Any rows finished?"}
     F -->|No| D
@@ -118,10 +120,12 @@ compare individual and phased execution on the same GPUs.
 The paged cache checks aggregate demand under a mutex. When a request
 fits within the configured ceiling, the cache extends the page table,
 CLOCK reference bits and host swap handles before returning page IDs.
-Live IDs remain stable. If a request still cannot reserve its pages, it runs
-individually. Other rows keep their pages through execution because they
-will finish without returning to the queue for swap-in. Extra buffers are released
-on the last reference. The table can stay large without keeping all
+Live IDs remain stable. When a request cannot reserve pages, selected
+rows keep their references. Individual llama.cpp generation clears sequence
+zero, so the executor must reserve that slot first. A paused request or a
+retained session can still own it. In that case the server returns
+[`sequence_overloaded`](API_SURFACE.md#sequence-overload).
+Extra buffers are released on the last reference. The table can stay large without keeping all
 those buffers allocated. In the [automatic growth experiment](LOCAL_SERVING.md#automatic-page-growth),
 capacity rose from 32 to 153 to 585 pages on both GPUs. At 1,024 tokens
 the extra 65 pages covered one incoming reservation before the scheduler
