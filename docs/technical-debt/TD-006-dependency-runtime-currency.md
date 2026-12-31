@@ -60,3 +60,8 @@ is specific to the tested HIP compiler and GPU target. To roll back,
 restore the previous gitlink, manifest and CMake settings together,
 run `git submodule update --init --recursive` and rebuild each backend
 in a fresh directory.
+
+The v1.3.0 headers deprecate `llama_batch_init`, `llama_batch_free` and
+`llama_decode`. The current provider still uses these entry points.
+Before removing them, verify the extended batch and `llama_process`
+migration against the same prompt, embedding and logits-index tests.

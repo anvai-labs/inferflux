@@ -32,6 +32,31 @@ flowchart LR
 | CPU-only | `cmake -S . -B build -DENABLE_CUDA=OFF -DENABLE_ROCM=OFF -DENABLE_MPS=OFF && cmake --build build -j` |
 | Coverage | `cmake -S . -B build-cov -DENABLE_COVERAGE=ON -DCMAKE_BUILD_TYPE=Debug && cmake --build build-cov -j` |
 
+The llama.cpp v1.3.0 HIP backend requires ROCm 6.3 or newer. Check the
+[WSL2 setup for the R9700](ROCM_INSTALLATION_GUIDE_WSL.md) for the tested
+toolchain. Rebuild consumers of shared llama.cpp libraries after upgrading
+because the Linux SONAME changed from `libllama.so.0` to `libllama.so.1`.
+
+### Validate the optional vision build
+
+The default build keeps vision disabled. To check the pinned llama.cpp
+image decoder, build the upstream `mtmd` target through InferFlux.
+Use a fresh directory when the submodule revision changes.
+
+```bash
+git submodule update --init --recursive
+cmake -S . -B build-vision -DCMAKE_BUILD_TYPE=Release -DENABLE_MTMD=ON \
+  -DENABLE_CUDA=OFF -DENABLE_ROCM=OFF -DENABLE_MPS=OFF -DENABLE_VULKAN=OFF
+cmake --build build-vision --target inferfluxd inferflux_tests -j
+./build-vision/inferflux_tests '[mtmd]'
+./build-vision/inferflux_tests '[multimodal]~[mtmd]'
+```
+
+The first test decodes a PNG and checks pixel values and ownership.
+The second checks preprocessing. Neither requires model weights. Vision
+generation also requires a compatible model and projector. The optional
+FFmpeg video decoder stays off by default.
+
 ## 3) Local Development Loop
 
 ### Run server quickly
