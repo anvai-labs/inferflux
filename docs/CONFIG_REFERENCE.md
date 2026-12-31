@@ -376,7 +376,10 @@ adding that histogram's sum to admission time would count work twice.
 Session handle contract:
 - API behavior remains stateless by default.
 - `session_id` support is opt-in and only active when `session_handles.enabled=true`.
-- Session leases use the session ID as their key. Keep handles disabled on shared servers unless a trusted gateway assigns unique IDs scoped to each user.
+- Session leases use the authenticated cache subject and session ID together.
+  When a gateway shares one credential across users, assign a separate
+  session ID per conversation. A model switch or a new backend instance
+  requires fresh prefill.
 - KV dtype stays server/model-load scoped (`runtime.cuda.kv_cache_dtype`), not per request/session.
 - `runtime.scheduler.policy` can be overridden with `INFERFLUX_SCHED_POLICY`.
 

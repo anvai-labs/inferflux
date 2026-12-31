@@ -3,12 +3,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace inferflux {
+class LlamaCppBackend;
 namespace scheduler {
 
 struct SessionHandleState {
@@ -17,6 +19,8 @@ struct SessionHandleState {
   uint64_t sequence_generation{0};
   std::vector<int> prompt_tokens;
   std::vector<int> block_table;
+  // An unloaded model must not be kept alive or confused with a reload.
+  std::weak_ptr<LlamaCppBackend> backend;
 };
 
 class SessionHandleManager {

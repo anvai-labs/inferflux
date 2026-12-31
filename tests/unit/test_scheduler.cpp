@@ -1924,9 +1924,10 @@ TEST_CASE("Scheduler keeps non-split backends on local decode lane",
   REQUIRE(ReadDisaggTicketStageTotal("enqueued") - enqueued_before == 0);
 }
 
-TEST_CASE("Scheduler skips KV blob serialize/hydrate for process-local native "
-          "split handoff",
-          "[scheduler][distributed]") {
+TEST_CASE("Split handoff releases source and destination leases",
+          "[scheduler][distributed][cache_ownership]") {
+  const bool local = GENERATE(false, true);
+  CAPTURE(local);
   SimpleTokenizer tokenizer;
   auto device = std::make_shared<CPUDeviceContext>();
   auto cache = std::make_shared<PagedKVCache>(
@@ -1941,7 +1942,7 @@ TEST_CASE("Scheduler skips KV blob serialize/hydrate for process-local native "
   REQUIRE(router->RegisterModel(info, backend));
   REQUIRE(router->SetDefaultModel(info.id));
 
-  auto transport = std::make_shared<CapturingKVTransport>(true);
+  auto transport = std::make_shared<CapturingKVTransport>(local);
   DisaggregatedConfig disagg_config;
   disagg_config.decode_pool_size = 1;
   disagg_config.kv_transport = transport;
@@ -1950,6 +1951,7 @@ TEST_CASE("Scheduler skips KV blob serialize/hydrate for process-local native "
   Scheduler scheduler(tokenizer, device, cache, router, nullptr, nullptr,
                       FairnessConfig{}, disagg_config);
 
+  const auto initial_slots = scheduler.SlotManager()->GetFreeSlotCount();
   InferenceRequest req;
   req.model = info.id;
   req.prompt = "process local split handoff test";
@@ -1962,9 +1964,11 @@ TEST_CASE("Scheduler skips KV blob serialize/hydrate for process-local native "
   const auto packets = transport->Snapshot();
   REQUIRE_FALSE(packets.empty());
   REQUIRE(packets.front().sequence_id >= 0);
-  REQUIRE(packets.front().kv_blob.empty());
-  REQUIRE(backend->SerializeCalls() == 0);
-  REQUIRE(backend->HydrateCalls() == 0);
+  REQUIRE(packets.front().kv_blob.empty() == local);
+  REQUIRE(backend->SerializeCalls() == (local ? 0 : 1));
+  REQUIRE(backend->HydrateCalls() == (local ? 0 : 1));
+  CHECK(scheduler.SlotManager()->GetFreeSlotCount() == initial_slots);
+  CHECK(cache->NumFreeBlocks() == 16);
 }
 
 TEST_CASE("Scheduler advances distributed KV ticket to committed on dequeue",
@@ -3073,6 +3077,33 @@ TEST_CASE("Scheduler reports only accepted cache reuse",
   }
 }
 
+TEST_CASE("Individual decode preserves the scheduler's prompt page references",
+          "[scheduler][page_pressure][cache_ownership]") {
+  SimpleTokenizer tokenizer;
+  auto cache = std::make_shared<PagedKVCache>(
+      8, 1024, PagedKVCache::EvictionPolicy::kLRU);
+  auto backend = std::make_shared<ReadyStubBackend>("ok");
+  BatchExecutor executor(&tokenizer, std::make_shared<CPUDeviceContext>(),
+                         cache, nullptr, nullptr);
+  InferenceRequest request;
+  request.sequence_id = 1;
+  request.n_past = 40;
+  // A backend can finish prefill without sampling the first token. Decode
+  // then runs individually while the scheduler still owns all prompt pages.
+  request.first_token = -1;
+  request.max_tokens = 1;
+  request.block_table = cache->ReserveBlocks(4);
+  auto pages = request.block_table;
+  RequestBatch batch;
+  batch.requests.push_back(&request);
+  auto result = executor.ExecuteBatch(batch, {backend});
+  REQUIRE(result.size() == 1);
+  REQUIRE(result.front().completion == "ok");
+  CHECK(request.block_table == pages);
+  cache->ReleaseBlocksRef(request.block_table);
+  CHECK(cache->NumFreeBlocks() == 8);
+}
+
 TEST_CASE("Scheduler releases blocks when admission or donation is declined",
           "[scheduler][cache_ownership]") {
   class TwoSequenceBackend : public PositionCheckingBackend {
@@ -3406,6 +3437,7 @@ TEST_CASE("Scheduler never reuses one model's session KV in another model",
   disagg.decode_pool_size = 0;
   Scheduler scheduler(tokenizer, std::make_shared<CPUDeviceContext>(), cache,
                       router, nullptr, nullptr, {}, disagg, {}, config);
+  std::shared_ptr<PositionCheckingBackend> prior;
   for (const auto *model : {"amd", "nvidia", "amd"}) {
     InferenceRequest request;
     request.model = model;
@@ -3416,6 +3448,9 @@ TEST_CASE("Scheduler never reuses one model's session KV in another model",
     REQUIRE_FALSE(result.no_backend);
     REQUIRE(result.model_id == model);
     REQUIRE(result.cached_prompt_tokens == 0);
+    if (prior)
+      CHECK(prior->pos_max.at(0) == -1);
+    prior = result.model_id == "amd" ? amd : nvidia;
   }
   REQUIRE(amd->position_violations == 0);
   REQUIRE(nvidia->position_violations == 0);
@@ -3868,6 +3903,27 @@ TEST_CASE(
   REQUIRE(slots.ReleaseLease(*second));
   REQUIRE(slots.TryBeginStandalone(&b));
   slots.EndStandalone(&b);
+}
+
+TEST_CASE("Retained sessions use the authenticated cache subject",
+          "[scheduler][cache_ownership][session_handles]") {
+  LocalBatchFixture f(false, 2, false, 16384, 0, 0, 2, false, 0, false, 512, 0,
+                      true);
+  auto run = [&](int id, const char *subject) {
+    auto future = f.add(id, "repeat", 2);
+    auto &req = f.selection.pending.back()->inference;
+    req.session_id = "shared-name";
+    req.cache_subject = subject;
+    f.run();
+    return future.get();
+  };
+  REQUIRE(run(1, "alice").cached_prompt_tokens == 0);
+  CHECK(run(2, "bob").cached_prompt_tokens == 0);
+  CHECK(run(3, "alice").cached_prompt_tokens == 39);
+  CHECK(run(4, "bob").cached_prompt_tokens == 39);
+  CHECK(f.scheduler->SlotManager()->GetFreeSlotCount() == 0);
+  f.scheduler.reset();
+  CHECK(f.cache->NumFreeBlocks() == 32);
 }
 
 TEST_CASE("Standalone generation preserves sequence zero on another model",

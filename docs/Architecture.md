@@ -401,7 +401,7 @@ Backend parity principles (from the retired Backend Parity design note):
 | KV cache | Separate lifecycle from weights; precision is fixed at model-load scope |
 | KV sizing | InferFlux CUDA can auto-tune max sequence length against a VRAM budget and exports planning metrics |
 | Prefix reuse | Radix-trie prefix cache (`RadixPrefixCache`) with backend-verified KV consistency and balanced acquire/release accounting |
-| Session reuse | Optional `session_id` lease layer with TTL; disabled in decode-worker mode today |
+| Session reuse | Optional leases keyed by cache subject and `session_id`, bound to the original backend and disabled in decode-worker mode |
 | Slot lifecycle | Universal slot manager with generation counters; stale-KV reuse and hybrid-memory trim fixed (#162) |
 
 ## 7) Distributed Runtime Status

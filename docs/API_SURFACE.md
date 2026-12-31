@@ -95,8 +95,10 @@ graph TD
   model, indices and token usage are unchanged. Other values and non-string
   encodings return400 before backend dispatch. This encoding change does not
   add dimension reduction or tokenizer-ID inputs.
-- `session_id` is an optional InferFlux extension for `/v1/completions` and `/v1/chat/completions`;
-  it is ignored unless `runtime.scheduler.session_handles.enabled=true` and does not change default stateless behavior.
+- `session_id` is optional for `/v1/completions` and `/v1/chat/completions`.
+  Enabling `runtime.scheduler.session_handles.enabled` scopes session reuse to
+  the cache subject, session ID and original model backend. Clients sharing
+  credentials should use distinct session IDs. The default remains stateless.
 - Request/response headers are matched case-insensitively (RFC 9110 §5.1), including
   `Authorization` and its `Bearer` scheme (§11.1) — lowercase `authorization` from
   HTTP/2-era clients authenticates identically.
@@ -212,6 +214,12 @@ any candidate encounters this error. An open SSE stream sends the JSON
 error in a `data:` frame followed by `[DONE]`. Retry with backoff. If this
 recurs, check slot capacity, retained sessions and the
 [scheduler page limit](CONFIG_REFERENCE.md#kv-cache).
+
+`inferctl chat` and `inferctl completion` exit with status 1 on HTTP errors,
+SSE error frames or streams that end without `[DONE]`. Buffered commands
+preserve the JSON error on stdout. Streaming commands report errors on
+stderr. Interactive chat leaves failed turns out of the history and
+returns status 1 on exit if any turn failed.
 
 ## 6) Model Identity Contract
 

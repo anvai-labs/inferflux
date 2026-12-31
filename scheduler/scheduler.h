@@ -219,8 +219,7 @@ private:
   ResolveBackends(const std::vector<std::shared_ptr<PendingRequest>> &batch);
   void ReleaseStaleSequenceLease(int slot, uint64_t generation);
   bool RequestUsesSessionHandle(const InferenceRequest &request) const;
-  void ReleaseSessionState(const scheduler::SessionHandleState &state,
-                           std::shared_ptr<LlamaCppBackend> backend_hint);
+  void ReleaseSessionState(const scheduler::SessionHandleState &state);
   void FinalizeSessionLease(PendingRequest *pending, bool commit_state);
   // Release a finished request's session lease OR its paged-block reference,
   // sequence slot, and sequence lease. Callers own the queue mutex decision

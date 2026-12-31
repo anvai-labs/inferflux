@@ -563,7 +563,8 @@ void BatchExecutor::ExecuteBatch(
               continue;
             for (size_t j = 0; j < group.batch.requests.size(); ++j) {
               const auto &path = group.batch.requests[j]->cache_execution_path;
-              if (group.backends[j] == group.backends[i] &&
+              if (!results[j].sequence_overloaded &&
+                  group.backends[j] == group.backends[i] &&
                   (path == "full_generate" || path == "full_generate_images"))
                 row->cache_prefill_complete = false;
             }
@@ -845,13 +846,19 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
     }
   }
 
-  int kv_page = -1;
-  if (cache_) {
+  // A prefilled row owns its prompt pages until the scheduler retires it.
+  // Only full generation without an existing table needs a temporary page.
+  struct ScratchPage {
+    PagedKVCache *cache;
+    int id{-1};
+    ~ScratchPage() {
+      if (id >= 0)
+        cache->ReleasePage(id);
+    }
+  } scratch{cache_.get()};
+  if (cache_ && inference.block_table.empty()) {
     try {
-      kv_page = cache_->ReservePage();
-      if (kv_page >= 0) {
-        inference.block_table = {kv_page};
-      }
+      scratch.id = cache_->ReservePage();
     } catch (const std::exception &ex) {
       log::Error("batch_executor",
                  std::string("KV cache reserve failed: ") + ex.what());
@@ -1055,11 +1062,6 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
         inference.output_tokens.clear();
         inference.phase = RequestPhase::kFinished;
         inference.fairness.yielded = false;
-        if (cache_ && kv_page >= 0) {
-          cache_->ReleaseBlocks(inference.block_table);
-          kv_page = -1;
-          inference.block_table.clear();
-        }
         MarkFirstTokenIfUnset(inference);
         return outcome;
       }
@@ -1084,10 +1086,6 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
   if (inference.output_tokens.empty() &&
       !IsNonAccumulatingCompletion(response.completion)) {
     inference.output_tokens = tokenizer_->Encode(response.completion);
-  }
-  if (cache_ && kv_page >= 0) {
-    cache_->ReleaseBlocks(inference.block_table);
-    inference.block_table.clear();
   }
 
   MarkFirstTokenIfUnset(inference);
