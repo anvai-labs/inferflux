@@ -45,6 +45,7 @@ graph TD
 | API surface | [API_SURFACE](API_SURFACE.md) |
 | Configuration | [CONFIG_REFERENCE](CONFIG_REFERENCE.md) |
 | Same Qwen2.5 3B model on both GPUs | [R9700 and RTX 4000 Ada](QWEN25_GPU_COMPARISON.md) |
+| Local servers with prompt reuse | [InferFlux, llama-server, Ollama and LM Studio](QWEN25_GPU_COMPARISON.md#ollama-and-lm-studio) |
 | Prompt reuse and cache settings | [Cache measurements](CACHE_BENCHMARK.md) |
 | Earlier GGUF and BF16 serving on AMD and NVIDIA | [InferFlux, Ollama and llama-server](LOCAL_SERVING.md) |
 | Desktop client in C | [Desktop integration](DESKTOP_INTEGRATION.md) |
