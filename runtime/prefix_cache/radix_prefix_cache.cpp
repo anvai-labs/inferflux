@@ -185,7 +185,8 @@ bool RadixPrefixCache::Insert(const std::vector<int> &tokens,
                               const std::shared_ptr<BackendInterface> &backend,
                               uint64_t sequence_generation,
                               const std::string &subject) {
-  if (capacity_ == 0 || tokens.empty() || block_table.empty()) {
+  if (capacity_ == 0 || tokens.empty() ||
+      (sequence_id >= 0 && block_table.empty())) {
     return false;
   }
 
@@ -208,31 +209,11 @@ bool RadixPrefixCache::Insert(const std::vector<int> &tokens,
       leaf->edge.assign(tokens.begin() + static_cast<std::ptrdiff_t>(offset),
                         tokens.end());
 
-      // The scheduler transfers one reference for EVERY donated block.
-      // Keeping only suffix blocks loses ownership of the prefix references
-      // when an edge splits, eventually exhausting the paged cache.
-      if (sequence_id >= 0)
-        leaf->block_table = block_table;
-      leaf->subject = subject;
-
-      leaf->sequence_id = sequence_id;
-      leaf->sequence_generation = sequence_generation;
-      leaf->backend = backend;
-      if (sequence_id >= 0)
-        live_sequences_++;
-
-      leaf->last_used.store(clock_.fetch_add(1, std::memory_order_relaxed) + 1,
-                            std::memory_order_relaxed);
+      auto *added = leaf.get();
       node->children[first] = std::move(leaf);
+      node = added;
       size_++;
-
-      while (live_sequences_ > max_sequences_) {
-        EvictOneSequenceLocked();
-      }
-      while (size_ > capacity_) {
-        EvictOne();
-      }
-      return true;
+      break;
     }
 
     RadixNode *child = it->second.get();
@@ -247,9 +228,8 @@ bool RadixPrefixCache::Insert(const std::vector<int> &tokens,
     node = child;
   }
 
-  // Live-sequence accounting for the (re)donation happens at the assignment
-  // below, together with old-donor cleanup.
-
+  // The scheduler transfers one reference for every donated block,
+  // including the shared prefix when an edge splits.
   if (kv_cache_ && !node->block_table.empty()) {
     kv_cache_->ReleaseBlocksRef(node->block_table);
   }
@@ -281,6 +261,15 @@ bool RadixPrefixCache::Insert(const std::vector<int> &tokens,
   }
   node->last_used.store(clock_.fetch_add(1, std::memory_order_relaxed) + 1,
                         std::memory_order_relaxed);
+
+  // Splitting a shorter prefix can add a node without creating a leaf.
+  // Donating to an existing metadata node can add a live sequence.
+  while (live_sequences_ > max_sequences_) {
+    EvictOneSequenceLocked();
+  }
+  while (size_ > capacity_) {
+    EvictOne();
+  }
   return true;
 }
 

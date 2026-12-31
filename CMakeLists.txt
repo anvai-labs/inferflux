@@ -1381,7 +1381,7 @@ if(Python3_Interpreter_FOUND)
             StubIntegrationTests.test_inferctl_admin_cache_rejects_multiple_operations
             StubIntegrationTests.test_inferctl_admin_cache_tokens_requires_warm
             StubIntegrationTests.test_inferctl_admin_cache_warm_requires_tokens
-            StubIntegrationTests.test_inferctl_admin_cache_warm_requires_completion
+            StubIntegrationTests.test_inferctl_admin_cache_warm_tokens_only
             StubIntegrationTests.test_inferctl_admin_cache_completion_tokens_requires_integer
             StubIntegrationTests.test_inferctl_admin_cache_status_auth_failure
             StubIntegrationTests.test_inferctl_admin_api_keys_rejects_multiple_operations

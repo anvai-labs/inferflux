@@ -70,11 +70,10 @@ public:
   bool Lookup(const std::vector<int> &tokens, BackendInterface *backend,
               RadixLookupResult *result, const std::string &subject = {});
 
-  // Insert a sequence of tokens and its corresponding block_table. Returns
-  // false when nothing was inserted (zero capacity, empty tokens, or empty
-  // block_table) — callers must then release the sequence slot normally
-  // instead of treating it as radix-owned. Administrative inserts (negative
-  // sequence IDs) own no pages and cannot displace live donations.
+  // A real sequence requires a nonempty block table. On rejection, the
+  // caller must release its slot normally. Administrative inserts (negative
+  // sequence IDs) require only tokens, own no pages and cannot displace live
+  // donations.
   bool Insert(const std::vector<int> &tokens,
               const std::vector<int> &block_table, int sequence_id,
               const std::shared_ptr<BackendInterface> &backend,

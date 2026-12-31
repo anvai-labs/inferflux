@@ -246,8 +246,21 @@ class StubIntegrationTests(unittest.TestCase):
                 self.assertIn("encoding_format", body)
 
     def test_cache_warm(self):
-        resp, body = self._post("/v1/admin/cache/warm", {"tokens": [1, 2, 3], "block_table": [100]})
-        self.assertEqual(resp.status, 200, msg=f"Status: {resp.status}, Body: {body}")
+        for payload in ({"tokens": [1, 2, 3]},
+                        {"tokens": [1, 2, 3], "block_table": [100]},
+                        {"tokens": [1, 2, 3], "completion": "legacy", "completion_tokens": 1}):
+            with self.subTest(payload=payload):
+                resp, body = self._post("/v1/admin/cache/warm", payload)
+                self.assertEqual(resp.status, 200, body)
+                self.assertTrue(json.loads(body)["metadata_only"])
+
+    def test_cache_warm_rejects_malformed_ids(self):
+        for payload in ({}, {"tokens": []}, {"tokens": [True]}, {"tokens": [1.5]},
+                        {"tokens": ["1"]}, {"tokens": [1 << 32]}, {"tokens": [-1]},
+                        {"tokens": [1], "block_table": []}, {"tokens": [1], "block_table": "1"}):
+            with self.subTest(payload=payload):
+                resp, body = self._post("/v1/admin/cache/warm", payload)
+                self.assertEqual(resp.status, 400, body)
 
     def test_tokenize_requires_input(self):
         resp, body = self._post("/v1/tokenize", {"model": "default"})
@@ -485,14 +498,26 @@ class StubIntegrationTests(unittest.TestCase):
         )
         self.assertIn("--tokens is required with --warm", result.stderr)
 
-    def test_inferctl_admin_cache_warm_requires_completion(self):
-        result = self._run_inferctl(["admin", "cache", "--warm", "--tokens", "1,2,3"])
-        self.assertNotEqual(
-            result.returncode,
-            0,
-            msg=f"rc={result.returncode} stdout={result.stdout} stderr={result.stderr}",
-        )
-        self.assertIn("--completion is required with --warm", result.stderr)
+    def test_inferctl_admin_cache_warm_tokens_only(self):
+        args = ["admin", "cache", "--warm", "--tokens", "42, 17, 0"]
+        for extra in ([], ["--completion", "legacy", "--completion-tokens", "1"]):
+            with self.subTest(extra=extra):
+                result = self._run_inferctl(args + extra)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                payload = json.loads(result.stdout)
+                self.assertEqual(payload["status"], "ok")
+                self.assertTrue(payload["metadata_only"])
+                self.assertGreater(payload["size"], 0)
+                if extra:
+                    self.assertIn("ignored", result.stderr)
+        result = self._run_inferctl(args + ["--completion-tokens", "1"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--completion-tokens requires --completion", result.stderr)
+        for ids in ("1,", "1,,3", "42bad", "1,-2", "4294967296"):
+            with self.subTest(ids=ids):
+                result = self._run_inferctl(args[:-1] + [ids])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Invalid token id", result.stderr)
 
     def test_inferctl_admin_cache_completion_tokens_requires_integer(self):
         result = self._run_inferctl(
@@ -1453,6 +1478,12 @@ class StubIntegrationPrefixCacheTests(DisposableServerTests):
                                                 {"tokens": [1, 2, 3], "block_table": [100]})
                 self.assertEqual(response.status, 409)
                 self.assertEqual(error["error"]["code"], "prefix_warm_declined")
+                result = subprocess.run(
+                    [INFERCTL_BIN, "admin", "cache", "--warm", "--tokens", "1,2,3",
+                     "--host", SERVER_HOST, "--port", str(port), "--api-key", "dev-key-123"],
+                    capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(json.loads(result.stdout)["error"]["code"], "prefix_warm_declined")
                 _, status = self._request(port, "GET", "/v1/admin/cache")
                 self.assertEqual(status["size"], 0)
 

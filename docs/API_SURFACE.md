@@ -177,13 +177,16 @@ process-local counters.
 | `checkpoint_saves`, `checkpoint_restores` | Successful saves and restores since startup |
 | `skipped_donations` | Retention decisions skipped by adaptive admission |
 
-`POST /v1/admin/cache/warm` requires nonempty integer arrays named `tokens`
-and `block_table`. The server accepts the block IDs for wire compatibility
-and stores only radix metadata. The operation creates no backend KV state
-or restorable checkpoint. A disabled cache or live sequence donors cause
-HTTP 409 with `error.code=prefix_warm_declined`. Use the HTTP endpoint for
-this payload. The legacy `inferctl admin cache --warm` completion payload
-lacks `block_table` and returns HTTP 400 on this server.
+`POST /v1/admin/cache/warm` accepts `{"tokens":[1,2,3]}`. The server
+also accepts a legacy `block_table` array but never acquires caller pages.
+Each supplied ID array must be nonempty. All IDs must be integers between
+0 and 2,147,483,647 inclusive. Invalid arrays return HTTP 400. Legacy
+`completion` and `completion_tokens` fields are ignored.
+
+Success returns `status: "ok"`, `metadata_only: true` and the current
+radix tree `size`. This operation creates no backend KV state or restorable
+checkpoint. A disabled cache or live sequence donors cause HTTP 409 with
+`error.code=prefix_warm_declined`.
 
 `GET /v1/admin/pools` returns three top-level objects for automation symmetry:
 

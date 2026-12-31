@@ -60,6 +60,13 @@ Use an admin-scoped `INFERCTL_API_KEY` for status. Omit `--table` for JSON.
 Compare checkpoint saves and restores with reused tokens under your workload.
 A lookup hit alone does not establish that the model skipped prefill.
 
+To seed radix metadata while the cache has no live sequence donors, use
+`inferctl admin cache --warm --tokens 1,2,3` with an admin key. The
+`metadata_only` result means no model computation took place. Use a real
+generation request to populate reusable KV state. Older scripts can still
+pass `--completion TEXT` and `--completion-tokens N`. The CLI warns and
+omits those values from the request.
+
 ### Local file paths
 
 | File | Location |

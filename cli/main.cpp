@@ -28,9 +28,11 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using json = nlohmann::json;
@@ -636,9 +638,9 @@ void PrintUsage() {
       << "  inferctl admin cache [--status] [--json|--table] [--host ... "
          "--port ... --api-key "
          "KEY]\n"
-      << "  inferctl admin cache --warm --tokens ID,ID,... --completion TEXT\n"
-         "                       [--completion-tokens N] [--host ... --port "
+      << "  inferctl admin cache --warm --tokens ID,ID,... [--host ... --port "
          "... --api-key KEY]\n"
+      << "      Seed radix metadata only. This does not compute KV state.\n"
       << "  inferctl admin api-keys [--list | --add KEY --scopes read,admin | "
          "--remove KEY]\n"
       << "  inferctl models [--id MODEL_ID] [--host 127.0.0.1] [--port 8080] "
@@ -2409,7 +2411,6 @@ int main(int argc, char **argv) {
         std::string warm_tokens_str;
         std::string warm_completion;
         bool warm_completion_tokens_set = false;
-        int warm_completion_tokens = 0;
         for (int i = 3; i < argc; ++i) {
           std::string arg = argv[i];
           if (arg == "--status") {
@@ -2439,9 +2440,10 @@ int main(int argc, char **argv) {
                                         &completion_tokens_value)) {
               return 1;
             }
-            try {
-              warm_completion_tokens = std::stoi(completion_tokens_value);
-            } catch (const std::exception &) {
+            std::size_t count = 0;
+            if (!inferflux::ParseNonnegativeSize(
+                    completion_tokens_value, count,
+                    std::numeric_limits<int>::max())) {
               std::cerr
                   << "inferctl admin cache: --completion-tokens must be an "
                      "integer"
@@ -2491,26 +2493,31 @@ int main(int argc, char **argv) {
                       << std::endl;
             return 1;
           }
-          if (warm_completion.empty()) {
-            std::cerr << "inferctl admin cache: --completion is required with "
-                         "--warm"
-                      << std::endl;
+          if (warm_completion_tokens_set && warm_completion.empty()) {
+            std::cerr << "inferctl admin cache: --completion-tokens requires "
+                         "--completion\n";
             return 1;
           }
+          if (!warm_completion.empty())
+            std::cerr << "inferctl admin cache: legacy completion options are "
+                         "ignored. Warming seeds radix metadata only.\n";
           json tokens_arr = json::array();
+          if (warm_tokens_str.back() == ',') {
+            std::cerr << "Invalid token id after trailing comma\n";
+            return 1;
+          }
           std::stringstream tok_ss(warm_tokens_str);
           std::string tok;
           while (std::getline(tok_ss, tok, ',')) {
-            try {
-              tokens_arr.push_back(std::stoi(Trim(tok)));
-            } catch (const std::exception &) {
+            std::size_t token = 0;
+            if (!inferflux::ParseNonnegativeSize(
+                    Trim(tok), token, std::numeric_limits<int>::max())) {
               std::cerr << "Invalid token id: " << tok << "\n";
               return 1;
             }
+            tokens_arr.push_back(token);
           }
-          json body_j{{"tokens", tokens_arr},
-                      {"completion", warm_completion},
-                      {"completion_tokens", warm_completion_tokens}};
+          json body_j{{"tokens", std::move(tokens_arr)}};
           auto resp = client.Post(BuildUrl(host, port, "/v1/admin/cache/warm"),
                                   body_j.dump(), headers);
           return PrintJsonResponseAndReturn(resp,

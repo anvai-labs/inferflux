@@ -85,15 +85,48 @@ TEST_CASE("Administrative cache warming cannot adopt pages or retire a donor",
   auto backend = std::make_shared<LlamaCppBackend>();
   RadixPrefixCache cache(pages, nullptr, RadixPrefixCacheLimits{1, 1});
   const auto blocks = pages->ReserveBlocks(4);
+  REQUIRE(cache.Insert({1}, {}, -1, nullptr));
+  RadixLookupResult lookup;
+  CHECK_FALSE(cache.Lookup({1}, backend.get(), &lookup));
+  CHECK(lookup.block_table.empty());
+  CHECK(cache.LiveSequences() == 0);
   REQUIRE(cache.Insert({1}, blocks, -1, nullptr));
   REQUIRE(cache.Insert({1}, blocks, -1, nullptr));
   REQUIRE(cache.Insert({2}, blocks, 0, backend));
   CHECK(pages->NumFreeBlocks() == 4);
   CHECK_FALSE(cache.Insert({2}, blocks, -1, nullptr));
   CHECK_FALSE(cache.Insert({3}, blocks, -1, nullptr));
+  CHECK_FALSE(cache.Insert({2}, {}, -1, nullptr));
+  CHECK_FALSE(cache.Insert({3}, {}, -1, nullptr));
+  REQUIRE(cache.Lookup({2}, backend.get(), &lookup));
+  CHECK(lookup.sequence_id == 0);
+  CHECK(lookup.block_table == blocks);
   CHECK(cache.LiveSequences() == 1);
   REQUIRE(cache.EvictOneSequence());
   CHECK(pages->NumFreeBlocks() == 8);
+}
+
+TEST_CASE("Warming a shorter prefix respects radix node capacity",
+          "[radix_cache][prefix_isolation]") {
+  RadixPrefixCache cache(nullptr, nullptr, RadixPrefixCacheLimits{1, 1});
+  REQUIRE(cache.Insert({1, 2, 3}, {}, -1, nullptr));
+  REQUIRE(cache.Insert({1, 2}, {}, -1, nullptr));
+  REQUIRE(cache.Insert({1}, {}, -1, nullptr));
+  CHECK(cache.Size() == 1);
+}
+
+TEST_CASE("Donating to warmed prefixes respects the live sequence limit",
+          "[radix_cache][prefix_isolation]") {
+  RadixPrefixCache cache(nullptr, nullptr, RadixPrefixCacheLimits{4, 1});
+  REQUIRE(cache.Insert({1}, {}, -1, nullptr));
+  REQUIRE(cache.Insert({2}, {}, -1, nullptr));
+  REQUIRE(cache.Insert({1}, {3}, 0, nullptr));
+  REQUIRE(cache.Insert({2}, {4}, 1, nullptr));
+  CHECK(cache.LiveSequences() == 1);
+  RadixLookupResult lookup;
+  CHECK_FALSE(cache.Lookup({1}, nullptr, &lookup));
+  REQUIRE(cache.Lookup({2}, nullptr, &lookup));
+  CHECK(lookup.sequence_id == 1);
 }
 
 TEST_CASE("Prefix lookup and transfer both require matching subject",
