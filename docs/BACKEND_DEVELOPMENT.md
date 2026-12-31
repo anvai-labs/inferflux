@@ -303,10 +303,12 @@ Shared backend infrastructure lives in `runtime/backends/common/`:
 batch helpers). `LlamaCppBackend` implements the common interface, and the
 factory + router stay backend-agnostic.
 
-Residual coupling (some runtime/execution paths still reference
-`LlamaCppBackend` types directly) is a known, deferred gap — untangling it
-is broad churn with limited near-term throughput value, and compatibility
-aliases come out only after batch execution and backend contracts settle.
+When a provider implements only `BackendInterface`, the scheduler keeps
+the router's selection for direct generation and embedding calls. Implement
+`Generate` for text, including the streaming callback and generated-token
+count. Phased prefill, slot reuse and decode refill currently require a
+checked `LlamaCppBackend` implementation. The image projector also requires
+that extension. Advertise only features that your execution path supports.
 
 Guidance:
 

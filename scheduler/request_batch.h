@@ -141,7 +141,9 @@ struct InferenceRequest {
   // Embedding work shares scheduler admission but never generation KV/session
   // state. Large input arrays yield between bounded backend calls.
   bool embedding_request{false};
-  std::shared_ptr<BackendInterface> embedding_backend;
+  // Pin the router selection across embedding slices and for standalone
+  // generation providers which do not implement llama.cpp sequence slots.
+  std::shared_ptr<BackendInterface> direct_backend;
   std::vector<std::string> embedding_inputs;
   std::size_t embedding_offset{0};
   std::size_t embedding_slice_size{32};

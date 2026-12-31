@@ -306,7 +306,7 @@ bool BurstStepEligible(
 class SamplerScope {
 public:
   SamplerScope(const InferenceRequest &req,
-               const std::shared_ptr<LlamaCppBackend> &backend)
+               const std::shared_ptr<BackendInterface> &backend)
       : backend_(backend ? backend.get() : nullptr) {
     if (!backend_)
       return;
@@ -318,7 +318,7 @@ public:
 
   // Alternate constructor for unified batch phased execution where grammar and
   // sampling params are provided directly (not via InferenceRequest).
-  SamplerScope(LlamaCppBackend *backend, const std::string &grammar,
+  SamplerScope(BackendInterface *backend, const std::string &grammar,
                const std::string &root, const SamplingParams &sp)
       : backend_(backend) {
     if (!backend_)
@@ -337,7 +337,7 @@ public:
   }
 
 private:
-  LlamaCppBackend *backend_{nullptr};
+  BackendInterface *backend_{nullptr};
   bool active_{false};
 };
 
@@ -496,12 +496,13 @@ void BatchExecutor::ExecuteBatch(
   for (size_t i = 0; all_placed && i < batch.requests.size(); ++i) {
     auto backend =
         i < backend_overrides.size() ? backend_overrides[i] : nullptr;
-    if (!backend && !batch.requests[i]->embedding_backend)
-      backend = ResolveBackend(batch.requests[i]->model, nullptr);
-    const auto placement_backend =
-        batch.requests[i]->embedding_backend
-            ? batch.requests[i]->embedding_backend
-            : std::static_pointer_cast<BackendInterface>(backend);
+    auto placement_backend = batch.requests[i]->direct_backend;
+    if (!placement_backend) {
+      placement_backend =
+          backend ? backend : ResolveBackend(batch.requests[i]->model, nullptr);
+      if (!backend)
+        backend = std::dynamic_pointer_cast<LlamaCppBackend>(placement_backend);
+    }
     const auto placement =
         placement_backend ? placement_backend->Placement() : DevicePlacement{};
     if (!placement_backend || placement.state != "verified_weights" ||
@@ -517,7 +518,10 @@ void BatchExecutor::ExecuteBatch(
   }
   if (all_placed && device_batches.size() > 1) {
     std::vector<std::future<std::vector<InferenceResult>>> tasks;
-    for (auto &[device, group] : device_batches) {
+    for (const auto &entry : device_batches) {
+      // C++17 lambdas cannot capture structured bindings.
+      const auto &device = entry.first;
+      const auto &group = entry.second;
       tasks.push_back(std::async(std::launch::async, [this, group, device] {
         const auto started = std::chrono::steady_clock::now();
         struct Diagnostic {
@@ -599,10 +603,12 @@ void BatchExecutor::ExecuteBatch(
   for (std::size_t i = 0; i < n; ++i) {
     auto *req = batch.requests[i];
     auto be = (i < backend_overrides.size()) ? backend_overrides[i] : nullptr;
-    if (!be && !req->embedding_request) {
-      be = ResolveBackend(req->model, nullptr);
-    }
-    if (CanRefill(*req) && be && be->IsReady()) {
+    if (!CanRefill(*req) || req->direct_backend)
+      continue;
+    if (!be)
+      be = std::dynamic_pointer_cast<LlamaCppBackend>(
+          ResolveBackend(req->model, nullptr));
+    if (be && be->IsReady()) {
       auto *key = be.get();
       auto it = group_index_by_backend.find(key);
       if (it == group_index_by_backend.end()) {
@@ -680,8 +686,10 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
   }
 
   std::string resolved_model = inference.resolved_model;
-  auto backend = std::move(backend_override);
-  if (!backend && !inference.embedding_backend) {
+  std::shared_ptr<BackendInterface> backend = inference.direct_backend;
+  if (!backend)
+    backend = std::move(backend_override);
+  if (!backend) {
     backend = ResolveBackend(inference.model, &resolved_model);
     inference.resolved_model = resolved_model;
   }
@@ -692,12 +700,8 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
 
   bool backend_ready = backend && backend->IsReady();
   if (inference.embedding_request) {
-    const auto embed_backend =
-        inference.embedding_backend
-            ? inference.embedding_backend
-            : std::static_pointer_cast<BackendInterface>(backend);
     try {
-      if (!embed_backend || !embed_backend->IsReady() ||
+      if (!backend || !backend->IsReady() ||
           inference.embedding_offset >= inference.embedding_inputs.size()) {
         throw std::runtime_error("embedding backend unavailable");
       }
@@ -707,7 +711,7 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
       std::vector<std::string> inputs(inference.embedding_inputs.begin() +
                                           inference.embedding_offset,
                                       inference.embedding_inputs.begin() + end);
-      response.embeddings = embed_backend->EmbedBatch(inputs);
+      response.embeddings = backend->EmbedBatch(inputs);
       if (response.embeddings.size() != inputs.size() ||
           std::any_of(response.embeddings.begin(), response.embeddings.end(),
                       [](const auto &value) { return value.empty(); })) {
@@ -715,7 +719,7 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
       }
       response.prompt_tokens = 0;
       for (const auto &input : inputs) {
-        response.prompt_tokens += embed_backend->EmbeddingTokenCount(input);
+        response.prompt_tokens += backend->EmbeddingTokenCount(input);
       }
     } catch (const std::exception &error) {
       response.no_backend = true;
@@ -781,6 +785,18 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
       }
     }
     outcome.prefill_ms = prefill_timer.ElapsedMs();
+  }
+
+  // Image generation is a llama.cpp extension, outside BackendInterface.
+  // Validate it before reserving a page or configuring the sampler.
+  std::shared_ptr<LlamaCppBackend> vision;
+  if (inference.has_images && backend_ready && backend->SupportsVision()) {
+    vision = std::dynamic_pointer_cast<LlamaCppBackend>(backend);
+    if (!vision) {
+      response.no_backend = true;
+      response.completion = "Image generation unavailable for this backend";
+      return outcome;
+    }
   }
 
   int kv_page = -1;
@@ -864,14 +880,14 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
                                decode_limit, chunk_cb, should_stop,
                                logprob_top_n, lp_out, inference.first_token,
                                inference.stop, &generated_tokens);
-      } else if (inference.has_images && backend->SupportsVision()) {
+      } else if (vision) {
         inference.cache_execution_path = "full_generate_images";
         metrics_.RecordCacheExecutionPath(inference.cache_execution_path);
         inference.cache_reused_tokens = 0;
         inference.cache_prefill_complete = false;
-        text = backend->GenerateWithImages(inference.prompt, inference.images,
-                                           decode_limit, chunk_cb, should_stop,
-                                           inference.stop);
+        text = vision->GenerateWithImages(inference.prompt, inference.images,
+                                          decode_limit, chunk_cb, should_stop,
+                                          inference.stop);
       } else {
         inference.cache_execution_path = "full_generate";
         inference.cache_reused_tokens = 0;
@@ -1564,7 +1580,7 @@ double BatchExecutor::ExecuteUnifiedBatchPhased(
   return decode_ms;
 }
 
-std::shared_ptr<LlamaCppBackend>
+std::shared_ptr<BackendInterface>
 BatchExecutor::ResolveBackend(const std::string &requested_model,
                               std::string *resolved_id) {
   if (!router_) {
@@ -1577,8 +1593,7 @@ BatchExecutor::ResolveBackend(const std::string &requested_model,
   if (resolved_id) {
     *resolved_id = info->id;
   }
-  return std::static_pointer_cast<LlamaCppBackend>(
-      router_->GetBackend(info->id));
+  return router_->GetBackend(info->id);
 }
 
 void BatchExecutor::ExecuteUnifiedBatchStep(

@@ -62,6 +62,7 @@ std::string ReadAll(int fd) {
 
 class ToolStreamBackend final : public BackendInterface {
 public:
+  int prefill_calls{0};
   bool LoadModel(const std::filesystem::path &,
                  const LlamaBackendConfig &) override {
     return true;
@@ -73,6 +74,7 @@ public:
     return {};
   }
   PrefillResult Prefill(const std::string &, int) override {
+    ++prefill_calls;
     PrefillResult result;
     result.ok = true;
     result.n_past = 1;
@@ -179,6 +181,9 @@ TEST_CASE(
           static_cast<ssize_t>(request.size()));
   const auto response = ReadAll(client.fd);
   server.Stop();
+  // This backend has no llama.cpp sequence slots. Generation must use the
+  // common interface without attempting a phased llama.cpp prefill.
+  CHECK(backend->prefill_calls == 0);
   REQUIRE(response.find("HTTP/1.1 200 OK") != std::string::npos);
   if (mode != 0) {
     const std::string expected =

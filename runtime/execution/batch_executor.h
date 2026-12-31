@@ -117,7 +117,7 @@ private:
                                    const ResultSink &deliver,
                                    const RefillPolicy *refill = nullptr);
 
-  std::shared_ptr<LlamaCppBackend>
+  std::shared_ptr<BackendInterface>
   ResolveBackend(const std::string &requested_model, std::string *resolved_id);
 
   SimpleTokenizer *tokenizer_;

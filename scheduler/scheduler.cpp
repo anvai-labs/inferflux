@@ -1759,7 +1759,6 @@ std::future<InferenceResult> Scheduler::Embed(InferenceRequest request) {
     return future;
   }
   request.embedding_request = true;
-  request.embedding_backend.reset();
   request.resolved_model.clear();
   request.embedding_offset = 0;
   request.embedding_results.clear();
@@ -1778,6 +1777,7 @@ std::future<InferenceResult> Scheduler::Embed(InferenceRequest request) {
 std::future<InferenceResult> Scheduler::Generate(InferenceRequest request) {
   auto pending = std::make_shared<PendingRequest>();
   pending->inference = std::move(request);
+  pending->inference.direct_backend.reset();
   pending->priority = pending->inference.priority;
   // Inline refills do not run the preemption pass. Attribute their tokens
   // to the submitted priority from the start.
@@ -2007,7 +2007,7 @@ Scheduler::BuildBatchLocked(const RefillBudget *refill) {
           resolved = router_->Resolve(inf.model);
         }
         if (resolved && !resolved->id.empty()) {
-          backend_hint = std::static_pointer_cast<LlamaCppBackend>(
+          backend_hint = std::dynamic_pointer_cast<LlamaCppBackend>(
               router_->GetBackend(resolved->id));
         }
       }
@@ -3523,7 +3523,7 @@ void Scheduler::ReleaseSessionState(
     return;
   }
   if (!backend_hint && router_ && !state.model_id.empty()) {
-    backend_hint = std::static_pointer_cast<LlamaCppBackend>(
+    backend_hint = std::dynamic_pointer_cast<LlamaCppBackend>(
         router_->GetBackend(state.model_id));
   }
   if (cache_ && !state.block_table.empty()) {
@@ -3675,8 +3675,7 @@ void Scheduler::ResolveBackends(
   }
   ModelSelectionOptions selection_options = ModelSelectionOptionsSnapshot();
   for (auto &pending : batch) {
-    if ((pending->inference.embedding_request &&
-         pending->inference.embedding_backend) ||
+    if (pending->inference.direct_backend ||
         HasBoundDecodeBackend(pending->inference, pending->resolved_backend)) {
       continue;
     }
@@ -3729,14 +3728,10 @@ void Scheduler::ResolveBackends(
     }
 
     if (selection.backend && selection.backend->IsReady()) {
-      if (pending->inference.embedding_request) {
-        pending->inference.embedding_backend = selection.backend;
-        pending->resolved_backend =
-            std::dynamic_pointer_cast<LlamaCppBackend>(selection.backend);
-      } else {
-        pending->resolved_backend =
-            std::static_pointer_cast<LlamaCppBackend>(selection.backend);
-      }
+      pending->resolved_backend =
+          std::dynamic_pointer_cast<LlamaCppBackend>(selection.backend);
+      if (pending->inference.embedding_request || !pending->resolved_backend)
+        pending->inference.direct_backend = selection.backend;
       pending->inference.resolved_model = selection.info.id;
       metrics_->RecordModelRoute(selection.info.id, selection.info.backend,
                                  true);

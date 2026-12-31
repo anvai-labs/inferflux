@@ -1555,8 +1555,8 @@ int main(int argc, char **argv) {
   // §2.2: Load multimodal projector if specified.
   if (llama_backend && !mmproj_path.empty()) {
     auto llama_backend_cast =
-        std::static_pointer_cast<inferflux::LlamaCppBackend>(llama_backend);
-    if (llama_backend_cast->LoadMmproj(mmproj_path)) {
+        std::dynamic_pointer_cast<inferflux::LlamaCppBackend>(llama_backend);
+    if (llama_backend_cast && llama_backend_cast->LoadMmproj(mmproj_path)) {
       std::cout << "[server] Multimodal projector loaded: " << mmproj_path
                 << "\n";
     } else {
