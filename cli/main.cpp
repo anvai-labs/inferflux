@@ -98,6 +98,38 @@ bool ParseStrictBoolValue(const std::string &raw, bool *value_out) {
   return false;
 }
 
+// Validate before a restart stops the current server. Both foreground and
+// background launchers inherit these values without writing the config.
+bool ApplyPrefixOption(const std::string &flag, const std::string &value) {
+  const char *name = nullptr;
+  std::size_t size = 0;
+  bool enabled = false;
+  if (flag == "--prefix-cache-capacity" &&
+      inferflux::ParseNonnegativeSize(value, size)) {
+    name = "INFERFLUX_PREFIX_CACHE_CAPACITY";
+  } else if (flag == "--prefix-checkpoint-mib" &&
+             inferflux::ParseNonnegativeSize(value, size, inferflux::kMaxMiB)) {
+    name = "INFERFLUX_PREFIX_CHECKPOINT_MIB";
+  } else if (flag == "--adaptive-prefix-retention" &&
+             ParseStrictBoolValue(value, &enabled)) {
+    name = "INFERFLUX_ADAPTIVE_PREFIX_RETENTION";
+  } else {
+    std::cerr << "inferctl: " << flag
+              << (flag == "--adaptive-prefix-retention"
+                      ? " requires true or false\n"
+                      : " requires a nonnegative integer within range\n");
+    return false;
+  }
+#ifdef _WIN32
+  const int rc = _putenv_s(name, value.c_str());
+#else
+  const int rc = setenv(name, value.c_str(), 1);
+#endif
+  if (rc != 0)
+    std::cerr << "inferctl: unable to apply " << flag << "\n";
+  return rc == 0;
+}
+
 bool ParsePrometheusMetricValue(const std::string &metrics_body,
                                 const std::string &metric_name,
                                 double *value_out) {
@@ -442,6 +474,31 @@ void PrintAdminPoolsRow(const std::string &label, const std::string &value) {
   std::cout << std::left << std::setw(kLabelW) << label << value << "\n";
 }
 
+void PrintAdminCacheTable(const json &payload) {
+  const auto policy = payload.value("prefix_policy", json::object());
+  auto row = [](const char *label, const json &source, const char *key) {
+    PrintAdminPoolsRow(label,
+                       JsonValueToText(source.value(key, json(nullptr))));
+  };
+  PrintAdminPoolsSectionHeader("PREFIX CACHE");
+  PrintAdminPoolsRow(
+      "Nodes / capacity",
+      JsonThresholdPair(payload.value("size", json(nullptr)),
+                        payload.value("capacity", json(nullptr))));
+  row("Lookup hits", payload, "hits");
+  row("Reused tokens", payload, "kv_reuse_tokens");
+  row("Adaptive retention", policy, "adaptive_prefix_retention");
+  row("Skipped donations", policy, "skipped_donations");
+  PrintAdminPoolsRow(
+      "Checkpoint bytes / budget",
+      JsonThresholdPair(
+          policy.value("checkpoint_bytes", json(nullptr)),
+          policy.value("checkpoint_budget_bytes", json(nullptr))));
+  row("Checkpoint entries", policy, "checkpoint_entries");
+  row("Checkpoint saves", policy, "checkpoint_saves");
+  row("Checkpoint restores", policy, "checkpoint_restores");
+}
+
 void PrintAdminPoolsTable(const json &payload) {
   if (!payload.is_object() || !payload.contains("pool_health") ||
       !payload.contains("scheduler") || !payload.contains("distributed_kv")) {
@@ -549,6 +606,9 @@ void PrintUsage() {
       << "  inferctl serve [--config ~/.inferflux/config.yaml] [--no-ui]\n"
       << "      Launch inferfluxd using the specified config (defaults to "
          "~/.inferflux/config.yaml).\n"
+      << "  Cache options for serve, server start and server restart\n"
+      << "      --prefix-cache-capacity N  --prefix-checkpoint-mib N\n"
+      << "      --adaptive-prefix-retention true|false\n"
       << "  inferctl status [--host 127.0.0.1] [--port 8080] [--api-key KEY]\n"
       << "  inferctl completion --prompt 'Hello' [--model MODEL] [--max-tokens "
          "N] [--stream]\n"
@@ -573,7 +633,8 @@ void PrintUsage() {
          "NAME] [--default] [--json]\n"
          "                       | --unload ID | --set-default ID [--host ... "
          "--port ... --api-key KEY]\n"
-      << "  inferctl admin cache [--status] [--host ... --port ... --api-key "
+      << "  inferctl admin cache [--status] [--json|--table] [--host ... "
+         "--port ... --api-key "
          "KEY]\n"
       << "  inferctl admin cache --warm --tokens ID,ID,... --completion TEXT\n"
          "                       [--completion-tokens N] [--host ... --port "
@@ -1623,6 +1684,17 @@ int main(int argc, char **argv) {
       serve_config_override = argv[++i];
     } else if (arg == "--no-ui") {
       serve_no_ui = true;
+    } else if (arg == "--prefix-cache-capacity" ||
+               arg == "--prefix-checkpoint-mib" ||
+               arg == "--adaptive-prefix-retention") {
+      if (command != "serve" &&
+          !(command == "server" && (std::string(argv[2]) == "start" ||
+                                    std::string(argv[2]) == "restart"))) {
+        std::cerr << "inferctl: " << arg << " is a startup option\n";
+        return 1;
+      }
+      if (!ApplyPrefixOption(arg, i + 1 < argc ? argv[++i] : ""))
+        return 1;
     } else if ((arg == "--message" || arg == "-m") && i + 1 < argc) {
       std::string raw = argv[++i];
       auto colon = raw.find(':');
@@ -2332,6 +2404,8 @@ int main(int argc, char **argv) {
       if (target == "cache") {
         bool status = false;
         bool do_warm = false;
+        bool output_table = false;
+        bool output_json = false;
         std::string warm_tokens_str;
         std::string warm_completion;
         bool warm_completion_tokens_set = false;
@@ -2340,6 +2414,10 @@ int main(int argc, char **argv) {
           std::string arg = argv[i];
           if (arg == "--status") {
             status = true;
+          } else if (arg == "--table") {
+            output_table = true;
+          } else if (arg == "--json") {
+            output_json = true;
           } else if (arg == "--warm") {
             do_warm = true;
           } else if (arg == "--tokens") {
@@ -2372,6 +2450,15 @@ int main(int argc, char **argv) {
             }
             warm_completion_tokens_set = true;
           }
+        }
+        if (output_json && output_table) {
+          std::cerr << "inferctl admin cache: choose at most one of --json, "
+                       "--table\n";
+          return 1;
+        }
+        if (output_table && do_warm) {
+          std::cerr << "inferctl admin cache: --table only applies to status\n";
+          return 1;
         }
         if (status && do_warm) {
           std::cerr << "inferctl admin cache: choose exactly one of --status "
@@ -2431,6 +2518,10 @@ int main(int argc, char **argv) {
         }
         auto resp =
             client.Get(BuildUrl(host, port, "/v1/admin/cache"), headers);
+        if (output_table && IsHttpSuccess(resp.status)) {
+          PrintAdminCacheTable(json::parse(resp.body));
+          return 0;
+        }
         return PrintJsonResponseAndReturn(resp,
                                           "inferctl admin cache --status");
       }

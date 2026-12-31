@@ -448,6 +448,25 @@ class StubIntegrationTests(unittest.TestCase):
         )
         self.assertIn("choose exactly one of --status or --warm", result.stderr)
 
+    def test_inferctl_admin_cache_formats(self):
+        for flags in ([], ["--json"]):
+            result = self._run_inferctl(["admin", "cache", "--status", *flags])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("checkpoint_budget_bytes", json.loads(result.stdout)["prefix_policy"])
+        table = self._run_inferctl(["admin", "cache", "--table"])
+        self.assertEqual(table.returncode, 0, table.stderr)
+        for name in ("PREFIX CACHE", "Adaptive retention", "Checkpoint bytes",
+                     "Checkpoint restores", "Skipped donations", "Reused tokens"):
+            self.assertIn(name, table.stdout)
+        conflict = self._run_inferctl(["admin", "cache", "--table", "--json"])
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn("choose at most one", conflict.stderr)
+        for flags in (["--warm", "--table"], ["--prefix-cache-capacity", "0"]):
+            result = self._run_inferctl(["admin", "cache", *flags])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("only applies to status" if "--warm" in flags else "startup option",
+                          result.stderr)
+
     def test_inferctl_admin_cache_tokens_requires_warm(self):
         result = self._run_inferctl(["admin", "cache", "--tokens", "1,2,3"])
         self.assertNotEqual(
@@ -1362,14 +1381,15 @@ class StubIntegrationReasoningTests(unittest.TestCase):
 
 
 
-class StubIntegrationEndpointRateTests(unittest.TestCase):
+class DisposableServerTests(unittest.TestCase):
     # Existing process helper protects shared listeners; every case owns a
     # disposable config/store and uses an ephemeral loopback port.
     ENDPOINTS = ("    generation: {requests_per_minute: 1, burst: 1}\n"
                  "    embeddings: {requests_per_minute: 1, burst: 1}\n")
 
     @contextmanager
-    def _server(self, directory, endpoints=ENDPOINTS, aggregate="600", expect_ready=True, full_config=None):
+    def _server(self, directory, endpoints=ENDPOINTS, aggregate="600", expect_ready=True,
+                full_config=None, overrides=None):
         directory = Path(directory)
         config = directory / "server.yaml"
         text = Path("config/server.yaml").read_text() if full_config is None else full_config
@@ -1380,6 +1400,10 @@ class StubIntegrationEndpointRateTests(unittest.TestCase):
             sock.bind((SERVER_HOST, 0))
             port = sock.getsockname()[1]
         env = os.environ.copy()
+        for key in ("INFERFLUX_PREFIX_CACHE_CAPACITY", "INFERFLUX_PREFIX_CHECKPOINT_MIB",
+                    "INFERFLUX_ADAPTIVE_PREFIX_RETENTION"):
+            env.pop(key, None)
+        env.update(overrides or {})
         env.update(INFERFLUX_HOST_OVERRIDE=SERVER_HOST, INFERFLUX_PORT_OVERRIDE=str(port),
                    INFERFLUX_MODEL_PATH="", INFERFLUX_RATE_LIMIT_PER_MINUTE=aggregate,
                    INFERFLUX_POLICY_STORE=str(directory / "policy.enc"),
@@ -1421,6 +1445,81 @@ class StubIntegrationEndpointRateTests(unittest.TestCase):
         finally:
             conn.close()
 
+class StubIntegrationPrefixCacheTests(DisposableServerTests):
+    def test_warm_reports_conflict_when_prefix_cache_is_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._server(tmp, overrides={"INFERFLUX_PREFIX_CACHE_CAPACITY": "0"}) as (port, _):
+                response, error = self._request(port, "POST", "/v1/admin/cache/warm",
+                                                {"tokens": [1, 2, 3], "block_table": [100]})
+                self.assertEqual(response.status, 409)
+                self.assertEqual(error["error"]["code"], "prefix_warm_declined")
+                _, status = self._request(port, "GET", "/v1/admin/cache")
+                self.assertEqual(status["size"], 0)
+
+    def test_prefix_policy_yaml_and_zero_environment_overrides(self):
+        config = Path("config/server.yaml").read_text().replace(
+            "runtime:\n", "runtime:\n  prefix_cache_capacity: 17\n"
+            "  prefix_checkpoint_mib: 3\n  adaptive_prefix_retention: true\n", 1)
+        for env, capacity, mib, adaptive in (
+            ({}, 17, 3, True),
+            ({"INFERFLUX_PREFIX_CACHE_CAPACITY": "0"}, 0, 0, False),
+            ({"INFERFLUX_PREFIX_CHECKPOINT_MIB": "0",
+              "INFERFLUX_ADAPTIVE_PREFIX_RETENTION": "false"}, 17, 0, False),
+            ({"INFERFLUX_PREFIX_CACHE_CAPACITY": "24",
+              "INFERFLUX_PREFIX_CHECKPOINT_MIB": "8"}, 24, 8, True),
+        ):
+            with self.subTest(env=env), tempfile.TemporaryDirectory() as tmp:
+                with self._server(tmp, full_config=config, overrides=env) as (port, _):
+                    response, status = self._request(port, "GET", "/v1/admin/cache")
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(status["capacity"], capacity)
+                    policy = status["prefix_policy"]
+                    self.assertIs(policy["adaptive_prefix_retention"], adaptive)
+                    self.assertEqual(policy["checkpoint_budget_bytes"], mib * 1024 * 1024)
+                    for metric in ("checkpoint_bytes", "checkpoint_entries", "checkpoint_saves",
+                                   "checkpoint_restores", "skipped_donations"):
+                        self.assertEqual(policy[metric], 0)
+
+    def test_invalid_prefix_checkpoint_limits_rejected_before_serving(self):
+        for value in ("-1", "2MiB", str(1 << 44)):
+            for from_env in (False, True):
+                with self.subTest(value=value, from_env=from_env), tempfile.TemporaryDirectory() as tmp:
+                    config = "runtime: {prefix_checkpoint_mib: " + ("0" if from_env else value) + "}"
+                    env = {"INFERFLUX_PREFIX_CHECKPOINT_MIB": value} if from_env else {}
+                    with self._server(tmp, full_config=config, overrides=env,
+                                      expect_ready=False) as (_, proc):
+                        self.assertEqual(proc.wait(timeout=3), 1)
+
+    @unittest.skipIf(os.name == "nt", "executable test fixture uses a POSIX shebang")
+    def test_inferctl_serve_passes_prefix_options_without_editing_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "server.yaml"
+            config.write_text("runtime: {}\n")
+            fake = Path(tmp) / "inferfluxd"
+            fake.write_text("#!/bin/sh\n"
+                            'echo "$INFERFLUX_PREFIX_CACHE_CAPACITY $INFERFLUX_PREFIX_CHECKPOINT_MIB '
+                            '$INFERFLUX_ADAPTIVE_PREFIX_RETENTION"\n')
+            fake.chmod(0o700)
+            env = {key: val for key, val in os.environ.items() if not key.startswith("INFERFLUX_")}
+            # The foreground launcher must find only this disposable fixture.
+            env["PATH"] = tmp
+            env["INFERFLUX_PREFIX_CACHE_CAPACITY"] = "77"
+            cmd = [INFERCTL_BIN, "serve", "--config", str(config), "--prefix-cache-capacity", "18",
+                   "--prefix-checkpoint-mib", "4", "--adaptive-prefix-retention", "true"]
+            result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("18 4 true", result.stdout)
+            self.assertEqual(config.read_text(), "runtime: {}\n")
+            for flag, value in (("--prefix-cache-capacity", "-1"),
+                                ("--prefix-checkpoint-mib", str(1 << 44)),
+                                ("--adaptive-prefix-retention", "maybe")):
+                result = subprocess.run(cmd[:4] + [flag, value], env=env, capture_output=True,
+                                        text=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(flag, result.stderr)
+
+
+class StubIntegrationEndpointRateTests(DisposableServerTests):
     def test_exact_routes_share_generation_and_isolate_embeddings(self):
         with tempfile.TemporaryDirectory() as directory, self._server(directory) as (port, _):
             response, _ = self._request(port, "POST", "/v1/completions", {}, key="invalid")

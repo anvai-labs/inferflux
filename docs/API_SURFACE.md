@@ -50,7 +50,7 @@ graph TD
 | `/v1/admin/models/default` | `PUT` | `admin` | Set default model |
 | `/v1/admin/routing` | `GET`, `PUT` | `admin` | Capability fallback policy |
 | `/v1/admin/cache` | `GET` | `admin` | Prefix/KV cache status. `memory.paged_kv` includes current `total_blocks`, ceiling `max_blocks` and `used_blocks`. See [page growth](CONFIG_REFERENCE.md#kv-cache). |
-| `/v1/admin/cache/warm` | `POST` | `admin` | Seed cache entry |
+| `/v1/admin/cache/warm` | `POST` | `admin` | Seed radix metadata. Returns 409 if the cache declines the insert. |
 | `/v1/admin/pools` | `GET` | `admin` | Pool readiness plus scheduler and distributed KV transport state |
 
 ## 3) Ops Endpoints
@@ -116,7 +116,7 @@ graph TD
 
 | Field | Meaning |
 |---|---|
-| `prompt_tokens_details.cached_tokens` | Prompt tokens served from the radix prefix cache / session KV reuse. Always present — an explicit `0` on a miss. `prompt_tokens` stays inclusive; fresh input = `prompt_tokens − cached_tokens`. |
+| `prompt_tokens_details.cached_tokens` | Prompt tokens reused from a radix prefix, restored checkpoint or session KV. Always present with `0` on a miss. Subtract cached tokens from `prompt_tokens` to get fresh input. |
 | `duration_ms` | Request accept → last token, server-measured. |
 | `time_to_first_token_ms` | Request accept → first token; streaming requests only. |
 | `client_request_id` | Echoed when the caller supplies `client_request_id` (body) or `x-inferflux-client-request-id` (header); also echoed as a response header. |
@@ -161,6 +161,29 @@ returns `requests_per_minute`, `aggregate_source` (`yaml`, `environment`,
 policy is enabled returns 400 `tokens_per_minute_must_be_positive_int32`. Admin scope
 remains mandatory for reads and writes. See [CONFIG_REFERENCE](CONFIG_REFERENCE.md)
 for validation and precedence.
+
+`GET /v1/admin/cache` requires admin scope. `inferctl admin cache --status`
+returns the JSON payload by default. Use `--table` for a summary. Existing
+fields such as `capacity`, `hits`, `kv_reuse_tokens` and `memory` remain
+available. The `prefix_policy` object describes the effective
+[startup controls](CONFIG_REFERENCE.md#prefix-reuse-across-requests) and
+process-local counters.
+
+| Field | Meaning |
+|---|---|
+| `adaptive_prefix_retention` | Whether adaptive retention is enabled |
+| `checkpoint_budget_bytes` | Effective checkpoint budget, zero when disabled |
+| `checkpoint_bytes`, `checkpoint_entries` | Currently charged host bytes and retained entries |
+| `checkpoint_saves`, `checkpoint_restores` | Successful saves and restores since startup |
+| `skipped_donations` | Retention decisions skipped by adaptive admission |
+
+`POST /v1/admin/cache/warm` requires nonempty integer arrays named `tokens`
+and `block_table`. The server accepts the block IDs for wire compatibility
+and stores only radix metadata. The operation creates no backend KV state
+or restorable checkpoint. A disabled cache or live sequence donors cause
+HTTP 409 with `error.code=prefix_warm_declined`. Use the HTTP endpoint for
+this payload. The legacy `inferctl admin cache --warm` completion payload
+lacks `block_table` and returns HTTP 400 on this server.
 
 `GET /v1/admin/pools` returns three top-level objects for automation symmetry:
 

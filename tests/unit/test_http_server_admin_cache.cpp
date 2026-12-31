@@ -31,6 +31,22 @@ using json = nlohmann::json;
 namespace inferflux {
 namespace {
 
+TEST_CASE("Prompt cache subjects separate OIDC claims from local identities",
+          "[http_server][prefix_cache]") {
+  HttpServer::AuthContext local;
+  HttpServer::AuthContext oidc;
+  oidc.is_oidc = true;
+  for (const auto &subject :
+       {std::string("anonymous"),
+        ApiKeyAuth::SubjectFromHash(ApiKeyAuth::HashKey("test-key"))}) {
+    local.subject = subject;
+    oidc.subject = subject;
+    CHECK(oidc.CacheSubject() != local.CacheSubject());
+    CHECK(oidc.subject == subject);
+    CHECK(local.subject == subject);
+  }
+}
+
 std::unique_ptr<Scheduler>
 MakeSchedulerWithPrefix(SimpleTokenizer &tokenizer,
                         std::shared_ptr<PagedKVCache> cache,
@@ -515,6 +531,9 @@ TEST_CASE("HttpServer admin cache endpoint includes memory payload",
   REQUIRE(body["memory"].contains("inferflux_cuda_model"));
   REQUIRE(body["memory"].contains("inferflux_cuda_kv"));
   REQUIRE(body["memory"].contains("paged_kv"));
+  REQUIRE(body["prefix_policy"]["adaptive_prefix_retention"] == false);
+  REQUIRE(body["prefix_policy"]["checkpoint_budget_bytes"] == 0);
+  REQUIRE(body["prefix_policy"]["checkpoint_entries"] == 0);
 
   REQUIRE(body["memory"]["inferflux_cuda_model"]["model"] == "qwen2.5-3b");
   REQUIRE(body["memory"]["inferflux_cuda_model"]["reserved_bytes"] == 4096);

@@ -403,6 +403,51 @@ Scheduler mixed-step env overrides:
   Use `2` for low-concurrency interactive traffic and keep `8` for explicit high-concurrency experiments only.
 - Keep `runtime.scheduler.decode_burst_tokens=0` unless you are explicitly testing scheduler fairness slices; it is not the same knob as `INFERFLUX_NATIVE_BURST_CHUNK_TOKENS`. Since the stateless-Generate fix, a nonzero value can no longer slice logprobs/structured-output requests into full re-prefills, but phased decode still yields every N tokens — set it only when you want that fairness cadence.
 
+### Prefix reuse across requests
+
+These startup settings apply to eligible phased requests. Changing them
+requires a server restart. Each environment variable overrides the YAML key
+in the same row.
+
+| Runtime key | Default | Environment variable | Effect |
+|---|---|---|---|
+| `runtime.prefix_cache_capacity` | `256` | `INFERFLUX_PREFIX_CACHE_CAPACITY` | Limit radix nodes and separately cap the number of host checkpoints. Zero disables both stores and adaptive retention. |
+| `runtime.prefix_checkpoint_mib` | `0` | `INFERFLUX_PREFIX_CHECKPOINT_MIB` | Limit host storage for prompt checkpoints in MiB. Zero disables checkpoints. |
+| `runtime.adaptive_prefix_retention` | `false` | `INFERFLUX_ADAPTIVE_PREFIX_RETENTION` | Under slot pressure or before saving a host checkpoint, wait for a repeat before retaining a new prompt. |
+
+For example, to try checkpoints on a hybrid model with a 512 MiB host budget,
+start with the following settings.
+
+```yaml
+runtime:
+  prefix_cache_capacity: 256
+  prefix_checkpoint_mib: 512
+  adaptive_prefix_retention: true
+```
+
+The checkpoint budget is a nonnegative integer. Startup rejects malformed
+values and sizes that overflow when converted to bytes. State is saved on
+demand, with space charged for the serialized state, tokens, subject and
+entry. Allow additional memory for the allocator and normal serving. An
+oversized entry is skipped. The cap does not increase GPU sequence slots.
+
+On eligible synchronous llama.cpp hybrid or recurrent models, enabling either
+option bypasses retention of completed sequences that cannot be trimmed
+safely. A positive budget allows snapshots immediately before the last
+prompt token for prompts of at least 32 tokens. A restore requires the same
+backend, request subject and matching saved tokens. The checkpoint cache
+separates OIDC subjects from API key identities and the shared anonymous
+identity. The server replays the final token. With adaptive retention enabled,
+checkpoint admission waits for a second recent observation of the same prompt.
+The third request can then reuse the saved state. For ordinary radix reuse the
+repeat requirement applies under slot pressure. Check the actual reuse with
+`usage.prompt_tokens_details.cached_tokens` and the [admin cache status](API_SURFACE.md).
+
+For a comparison with cross-request reuse disabled, set
+`INFERFLUX_PREFIX_CACHE_CAPACITY=0` and leave session handles off. This
+preserves each active request's own generation KV. To restore the defaults,
+remove all three overrides and restart with the default YAML values.
+
 ### KV cache
 
 | Key | Default pattern | Tuning intent |

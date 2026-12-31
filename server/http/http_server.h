@@ -181,6 +181,13 @@ private:
   struct AuthContext {
     std::string subject{"anonymous"};
     std::unordered_set<std::string> scopes;
+    bool is_oidc{false};
+
+    // An issuer can supply a subject equal to "anonymous" or to an existing
+    // "api-key:<hash>" identity. Keep audit and rate-limit identities intact.
+    std::string CacheSubject() const {
+      return is_oidc ? "oidc:" + subject : subject;
+    }
   };
 
   bool ResolveSubject(const std::string &header_blob, AuthContext *ctx) const;

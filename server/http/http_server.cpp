@@ -1807,6 +1807,7 @@ void HttpServer::AcceptLoop(Listener &listener) {
 bool HttpServer::ResolveSubject(const std::string &headers,
                                 AuthContext *ctx) const {
   ctx->subject = "anonymous";
+  ctx->is_oidc = false;
   ctx->scopes.clear();
   bool require_auth =
       (auth_ && auth_->HasKeys()) || (oidc_ && oidc_->Enabled());
@@ -1835,6 +1836,7 @@ bool HttpServer::ResolveSubject(const std::string &headers,
     std::string sub;
     if (oidc_->Validate(token, &sub)) {
       ctx->subject = sub.empty() ? "oidc-user" : sub;
+      ctx->is_oidc = true;
       ctx->scopes.insert("generate");
       ctx->scopes.insert("read");
       return true;
@@ -2880,6 +2882,8 @@ void HttpServer::HandleClient(ClientSession &session) {
         paged_kv ? paged_kv->GetUsageSnapshot() : PagedKVCache::UsageSnapshot{};
     const auto prefix_memory =
         cache ? cache->MemorySnapshot() : RadixPrefixMemorySnapshot{};
+    const auto policy =
+        scheduler_ ? scheduler_->PrefixCacheStatus() : PrefixPolicyStatus{};
     double hit_rate = (cm.hits + cm.misses) > 0
                           ? static_cast<double>(cm.hits) /
                                 static_cast<double>(cm.hits + cm.misses)
@@ -2897,7 +2901,15 @@ void HttpServer::HandleClient(ClientSession &session) {
     }
     json payload{
         {"size", cache ? static_cast<int64_t>(cache->Size()) : 0},
-        {"capacity", cache ? static_cast<int64_t>(cache->Capacity()) : 0},
+        {"capacity", cache ? cache->Capacity() : 0},
+        {"prefix_policy",
+         {{"adaptive_prefix_retention", policy.adaptive_prefix_retention},
+          {"checkpoint_budget_bytes", policy.checkpoint_budget_bytes},
+          {"checkpoint_bytes", policy.checkpoint_bytes},
+          {"checkpoint_entries", policy.checkpoint_entries},
+          {"checkpoint_restores", policy.checkpoint_restores},
+          {"checkpoint_saves", policy.checkpoint_saves},
+          {"skipped_donations", policy.skipped_donations}}},
         {"hits", static_cast<int64_t>(cm.hits)},
         {"misses", static_cast<int64_t>(cm.misses)},
         {"hit_rate", hit_rate},
@@ -2984,7 +2996,11 @@ void HttpServer::HandleClient(ClientSession &session) {
       return;
     }
     // We use a dummy sequence_id and null backend for administrative warming.
-    cache->Insert(tokens, block_table, -1, nullptr);
+    if (!cache->Insert(tokens, block_table, -1, nullptr)) {
+      SendAll(session, BuildResponse(BuildErrorBody("prefix_warm_declined"),
+                                     409, "Conflict"));
+      return;
+    }
     SendAll(session,
             BuildResponse(json({{"status", "ok"},
                                 {"size", static_cast<int64_t>(cache->Size())}})
@@ -3329,6 +3345,7 @@ void HttpServer::HandleClient(ClientSession &session) {
       req.max_tokens = parsed.max_tokens;
     }
     req.model = parsed.model;
+    req.cache_subject = auth_ctx.CacheSubject();
     req.session_id = parsed.session_id;
     if (req.session_id.empty()) {
       req.session_id = GetHeaderValue(headers, "x-inferflux-session-id");

@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <climits>
 #include <cstdlib>
 #include <limits>
 #include <string>
+#include <string_view>
 
 namespace inferflux {
 
@@ -89,9 +91,26 @@ inline int ParseIntEnv(const char *env_name, int default_value,
   return static_cast<int>(parsed);
 }
 
+/// Parse a decimal size, including zero. Reject signs, suffixes and overflow
+/// without changing the destination. Callers can bound a unit conversion.
+inline bool ParseNonnegativeSize(
+    std::string_view text, std::size_t &out,
+    std::size_t maximum = std::numeric_limits<std::size_t>::max()) {
+  if (text.empty())
+    return false;
+  std::size_t value = 0;
+  const auto *end = text.data() + text.size();
+  const auto result = std::from_chars(text.data(), end, value);
+  if (result.ec != std::errc{} || result.ptr != end || value > maximum)
+    return false;
+  out = value;
+  return true;
+}
+
 // Common size constants
 constexpr std::size_t kKiB = 1024;
 constexpr std::size_t kMiB = 1024 * kKiB;
 constexpr std::size_t kGiB = 1024 * kMiB;
+constexpr std::size_t kMaxMiB = std::numeric_limits<std::size_t>::max() / kMiB;
 
 } // namespace inferflux
