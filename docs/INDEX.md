@@ -44,7 +44,9 @@ graph TD
 | Runtime architecture | [Architecture](Architecture.md) |
 | API surface | [API_SURFACE](API_SURFACE.md) |
 | Configuration | [CONFIG_REFERENCE](CONFIG_REFERENCE.md) |
-| Local GGUF and BF16 serving on AMD and NVIDIA | [InferFlux, Ollama and llama-server](LOCAL_SERVING.md) |
+| Same Qwen2.5 3B model on both GPUs | [R9700 and RTX 4000 Ada](QWEN25_GPU_COMPARISON.md) |
+| Prompt reuse and cache settings | [Cache measurements](CACHE_BENCHMARK.md) |
+| Earlier GGUF and BF16 serving on AMD and NVIDIA | [InferFlux, Ollama and llama-server](LOCAL_SERVING.md) |
 | Desktop client in C | [Desktop integration](DESKTOP_INTEGRATION.md) |
 | Historical ROCm and CUDA benchmarks | [benchmarks](benchmarks.md) |
 | Multi-backend harness reference | [benchmarks](benchmarks.md) (harness appendix) |

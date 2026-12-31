@@ -11,6 +11,9 @@
 #include "runtime/backends/llama/llama_context_config.h"
 #include "runtime/backends/llama/llama_device_placement.h"
 #include <llama.h>
+#ifdef INFERFLUX_HAS_MTMD
+#include <mtmd-helper.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -22,6 +25,7 @@
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -950,6 +954,25 @@ bool LlamaCppBackend::LoadMmproj(const std::filesystem::path &mmproj_path) {
 #endif
 }
 
+#ifdef INFERFLUX_HAS_MTMD
+mtmd::bitmap DecodeImageBitmap(const mtmd_context *context,
+                               const DecodedImage &image) {
+  if (image.raw_bytes.empty())
+    return {};
+  const auto decoded = mtmd_helper_bitmap_init_from_buf(
+      context, image.raw_bytes.data(), image.raw_bytes.size(),
+      /*placeholder=*/false, mtmd_helper_init_opt_default());
+  // The generic decoder can also return a separately owned video context.
+  mtmd_helper::video_ptr video(decoded.video_ctx);
+  mtmd::bitmap bitmap(decoded.bitmap);
+  if (!bitmap.ptr || video || mtmd_bitmap_is_audio(bitmap.ptr.get()))
+    return {};
+  if (!image.image_id.empty())
+    bitmap.set_id(image.image_id.c_str());
+  return bitmap;
+}
+#endif
+
 std::string LlamaCppBackend::GenerateWithImages(
     const std::string &prompt, const std::vector<DecodedImage> &images,
     int max_tokens,
@@ -965,28 +988,22 @@ std::string LlamaCppBackend::GenerateWithImages(
   }
 
   // Build bitmap list from raw image bytes.
-  std::vector<mtmd_bitmap *> bitmaps;
-  bitmaps.reserve(images.size());
+  mtmd::bitmaps bitmaps;
+  bitmaps.entries.reserve(images.size());
   for (const auto &img : images) {
     if (img.raw_bytes.empty())
       continue;
-    auto *bmp = mtmd_helper_bitmap_init_from_buf(
-        mtmd_ctx_, img.raw_bytes.data(), img.raw_bytes.size());
-    if (!bmp) {
+    auto bitmap = DecodeImageBitmap(mtmd_ctx_, img);
+    if (!bitmap.ptr) {
       log::Error("llama_backend",
                  "failed to decode image bitmap; falling back to text-only");
-      for (auto *b : bitmaps)
-        mtmd_bitmap_free(b);
       return Generate(prompt, max_tokens, on_chunk, should_stop, 0, nullptr,
                       stop_seqs);
     }
-    if (!img.image_id.empty()) {
-      mtmd_bitmap_set_id(bmp, img.image_id.c_str());
-    }
-    bitmaps.push_back(bmp);
+    bitmaps.entries.push_back(std::move(bitmap));
   }
 
-  if (bitmaps.empty()) {
+  if (bitmaps.entries.empty()) {
     return Generate(prompt, max_tokens, on_chunk, should_stop, 0, nullptr,
                     stop_seqs);
   }
@@ -997,12 +1014,10 @@ std::string LlamaCppBackend::GenerateWithImages(
   input_text.text = prompt.c_str();
   input_text.add_special = true;
   input_text.parse_special = true;
-  const mtmd_bitmap **bitmap_ptr =
-      const_cast<const mtmd_bitmap **>(bitmaps.data());
-  int32_t rc =
-      mtmd_tokenize(mtmd_ctx_, chunks, &input_text, bitmap_ptr, bitmaps.size());
-  for (auto *b : bitmaps)
-    mtmd_bitmap_free(b);
+  const auto pointers = bitmaps.c_ptr();
+  int32_t rc = mtmd_tokenize(mtmd_ctx_, chunks, &input_text, pointers.data(),
+                             pointers.size());
+  bitmaps.entries.clear();
   if (rc != 0) {
     log::Error("llama_backend", "mtmd_tokenize failed (rc=" +
                                     std::to_string(rc) + "); falling back");
@@ -1011,11 +1026,14 @@ std::string LlamaCppBackend::GenerateWithImages(
                     stop_seqs);
   }
 
-  // Evaluate all chunks (text decode + image encode) through the model.
+  // As in Generate(), this request starts at position zero on sequence 0.
+  llama_memory_seq_rm(llama_get_memory(context_), 0, -1, -1);
   llama_pos n_past = 0;
-  int32_t n_batch = config_.batch_size;
-  rc = mtmd_helper_eval_chunks(mtmd_ctx_, context_, chunks, n_past, 0, n_batch,
-                               /*logits_last=*/true, &n_past);
+  const int32_t token_cap = static_cast<int32_t>(
+      EffectiveBatchTokenCap(context_, config_.batch_size));
+  rc =
+      mtmd_helper_eval_chunks(mtmd_ctx_, context_, chunks, n_past, 0, token_cap,
+                              /*logits_last=*/true, &n_past);
   mtmd_input_chunks_free(chunks);
   if (rc != 0) {
     log::Error("llama_backend", "mtmd_helper_eval_chunks failed (rc=" +
@@ -1023,9 +1041,8 @@ std::string LlamaCppBackend::GenerateWithImages(
     return {};
   }
 
-  // Decode loop: generate tokens starting from the updated n_past position.
-  int32_t batch_cap = std::max<int32_t>(config_.batch_size, max_tokens + 1);
-  llama_batch batch = llama_batch_init(batch_cap, 0, 1);
+  // The decode loop submits one token at a time after image prefill.
+  llama_batch batch = llama_batch_init(1, 0, 1);
 
   std::string output;
   int tokens_remaining = std::max(max_tokens, 1);

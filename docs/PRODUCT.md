@@ -27,7 +27,7 @@ flowchart LR
 |---|---|
 | Strong today | API/admin/CLI contracts, backend/provider identity, policy-visible fallback, prefix/KV reuse, admin pools visibility, and operator observability |
 | Foundation now | Native loader detection, memory-first GGUF dequant policy, KV auto-tune planning/metrics, optional session leases, distributed ticket lifecycle, timeout debt, optional fail-closed generation admission, and stepwise native burst decode on the live phased path |
-| Local concurrency | [December R9700 and RTX results](LOCAL_SERVING.md) report throughput and response latency for each tested engine, model and client count. |
+| Local concurrency | [Qwen2.5 3B on the R9700 and RTX 4000 Ada](QWEN25_GPU_COMPARISON.md) compares prompt length, client count, reuse, latency and memory on one host. |
 
 ## 3) Modern Serving Posture
 
@@ -141,7 +141,7 @@ quadrantChart
 
 | Area | Current posture | Target posture |
 |---|---|---|
-| Throughput | Compare the [December local GGUF results](LOCAL_SERVING.md) and [historical CUDA measurements](benchmarks.md) within each workload. |
+| Throughput | Compare [Qwen2.5 3B on both GPUs](QWEN25_GPU_COMPARISON.md) or see the [earlier multi-model tests](LOCAL_SERVING.md). |
 | Hardware coverage | strong baseline | maintain parity across CUDA/ROCm/MPS/Vulkan/MLX/CPU |
 | Enterprise controls | strong | keep lead with strict contracts |
 | CI contract enforcement | moderate-to-strong | mandatory GPU behavioral gate |

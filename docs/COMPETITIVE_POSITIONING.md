@@ -1,10 +1,27 @@
 # Competitive Positioning
 
+## Eight concurrent requests with llama.cpp v1.3.0
+
+In the [Qwen2.5 3B Q4_K_M comparison](QWEN25_GPU_COMPARISON.md#standalone-llama-server-at-eight-clients),
+InferFlux served new 1,024-token prompts with reuse disabled at **19.8%
+higher throughput on the R9700 and 22.8% higher on the RTX 4000 Ada**
+than standalone llama-server. Both served 32 output tokens per request.
+The p95 response time fell from 1.928 to 1.628 seconds on AMD and from
+1.756 to 1.438 seconds on NVIDIA. On each GPU, the two servers' sampled
+peaks were within 6 MiB of each other.
+
+Standalone llama-server was faster on short prompts and exact repeats
+with live reuse. These results cover two starts per configuration on
+one WSL2 workstation. They do not establish a general speed advantage.
+
+## Historical comparison with Ollama and llama-server
+
 The [December 2026 comparison](LOCAL_SERVING.md) measured short Qwen4
 Q4_K_M requests at eight clients on an R9700. InferFlux on ROCm averaged
 164.39 output tokens/s versus 65.62 on Ollama 0.40.26 and 59.77 on
 standalone llama-server. Disabling llama-server’s host prompt cache and
-checkpoints raised it to 176.40. The sampled GPU peaks were within
+checkpoints raised it to 176.40. Those two settings still allow live
+slots to reuse prompt tokens. The sampled GPU peaks were within
 86 MiB of one another. When the input grew to 1,024 tokens and the
 client issued one wave per pass, InferFlux led with 45.21 tokens/s
 versus 37.06 on the faster llama-server configuration. Caching policy
@@ -17,8 +34,9 @@ on short prompts and 43.40 at 1,024 input tokens. Corresponding p95
 latencies were 1.633 and 5.930 seconds. Keep cross-server ratios tied
 to the original comparison. The follow-up tested InferFlux alone.
 
-InferFlux led both peers on the short eight-client Qwen2.5 run on both
-GPUs. The RTX lead was small and individual pass rates varied. On mixed
+In the same December comparison, InferFlux had the highest mean throughput
+on short Qwen2.5 requests at eight clients on both GPUs. The RTX lead
+was small and individual pass rates varied. On mixed
 Qwen2.5 requests, both peers finished more requests per second on the
 RTX. The results below describe earlier configurations.
 
@@ -50,9 +68,8 @@ Reading:
   tok/s on Qwen3-14B and led on four other files. The largest observed
   difference was +51% on Qwen3-30B-A3B. The results do not isolate the
   effect of the admission policy.
-- LFM2.5 required the #162 fix (stale-KV slot reuse broke hybrid memory via
-  position-inconsistent batches — 237.6 tok/s serialized before the fix);
-  dense models are bandwidth-saturated per step, hence parity.
+- LFM2.5 required the #162 fix for stale KV state when reusing slots.
+  The serialized path measured 237.6 tok/s before the fix.
 - Earlier "17-36 tok/s on ROCm" readings in older snapshots were a
   misrouted-CPU-backend measurement artifact (the config loaded the HIP
   candidate while requests were served by the CPU backend), not device
@@ -87,15 +104,15 @@ InferFlux Positioning (Sep 7 2026, 2-run avg, tok/s):
   │  vLLM     675 tok/s at c=16   (2.00x over inferflux)      │
   │  SGLang   515 tok/s at c=16   (1.52x over inferflux)      │
   │  InferFlux 338 tok/s at c=16  (~7.1x scaling)             │
-  │  gap narrowed from 2.37-2.70x (Sep 4) to 1.52-2.00x       │
+  │  gap narrowed from 2.37-2.70x (Sep 5) to 1.52-2.00x       │
   │                                                           │
   │ Memory at the same workload (GPU peak, GB)                │
-  │  GGUF: inferflux 5.5 (ledger) vs llama.cpp 4.1            │
+  │  GGUF: inferflux 5.5 (ledger) vs llama_cpp_cuda 4.1       │
   │  ST:   inferflux 8.3-8.7 vs vLLM ~20.1 vs SGLang 18.2-20.1│
   └───────────────────────────────────────────────────────────┘
 ```
 
-## 0) Feasibility matrix (what runs where)
+## 0) Historical test environments
 
 | Engine | GGUF / CUDA | Safetensors / CUDA | GGUF / ROCm | Safetensors / ROCm |
 |---|---|---|---|---|
@@ -110,14 +127,14 @@ Note: the earlier "R9700 dropped out of WSL passthrough" caveat is resolved —
 the device is served through WSL2 GPU paravirtualization and the Sep 13 sweep
 was measured on it.
 
-### 0b) Stock llama.cpp server — the missing baseline (Sep 8)
+### 0b) Standalone llama-server (Sep 8)
 
-The campaign rows for "llama.cpp" measure InferFlux's **wrapper**
-(`llama_cpp_cuda`: InferFlux scheduler -> llama.cpp library), not the stock
-`llama-server` that ships with llama.cpp and carries its own continuous
-batching. Benchmarked separately (same model, same concurrent battery, 2-run
-averages, 256-token completions; built from the pinned submodule with CUDA;
-`-ngl 99 -c 4096 -np 16 -fa on` — the insights-applied configuration):
+The `llama_cpp_cuda` provider runs the llama.cpp library behind the
+InferFlux scheduler. Standalone `llama-server` uses its own scheduler.
+The September 8 test used Qwen2.5-3B, 256-token completions and three
+distinct prompts shared across requests. The table reports two-run
+averages in output tokens/s. We built llama-server from the pinned
+submodule with CUDA and used `-ngl 99 -c 4096 -np 16 -fa on`.
 
 | Backend | c=1 | c=8 | c=16 | GPU peak |
 |---|---|---|---|---|
@@ -125,60 +142,45 @@ averages, 256-token completions; built from the pinned submodule with CUDA;
 | wrapper `llama_cpp_cuda` (seqs=16, post-#117) | 104.7 | 311.7 | 590.8 | 3.0 GB |
 | stock `llama-server` (16 slots) | 104.4 | **390.1** | **664.4** | **3.0 GB** |
 
-- **Stock llama-server leads this burst workload at c>=8**: +20-31% over
-  `inferflux_cuda` and +12-13% over the tuned wrapper (per-run range across
-  the two runs), at the same 3.0 GB as the tuned wrapper. The campaign's "1.44x over llama.cpp at
-  c=16" claim holds only against the wrapper (and on the campaign's
-  32x64-token workload); against stock llama-server on this battery,
-  `inferflux_cuda` trails at c>=8.
-- Output inspection: stock-server responses are coherent and correct; its
-  greedy outputs vary more across slots (batch-composition numerics, same
-  phenomenon both engines show).
-- The two llama.cpp deployments serve different purposes: the wrapper
-  exists for InferFlux's scheduler/auth/policy surface, stock llama-server
-  for raw throughput. Closing the stock-server gap at c>=8 is the new
-  performance target; the campaign's workload (many short completions)
-  vs this battery (longer 256-token completions, 3 unique prompts shared
-  by all requests — prefix-cache-friendly, identically for every engine)
-  rank the engines differently, so both measurements are kept side by
-  side.
+Standalone llama-server led both providers at eight and 16 clients. At
+16 clients, it delivered 31.1% more throughput than native CUDA and
+12.5% more than the tuned `llama_cpp_cuda` provider. Both llama.cpp paths
+peaked at 3.0 GB, compared with 5.4 GB for native CUDA. Greedy outputs
+varied across slots. The September 7 test below used shorter completions.
 
-## 1) Current Position
+## 1) Historical RTX 4000 Ada comparison (Sep 7)
 
-Throughput, tok/s, 2-run average (RTX 4000 Ada, Qwen2.5-3B; multi-backend
-harness; per-cell response classification reported 0 failures everywhere):
+The table shows two-run mean output tok/s for Qwen2.5-3B at each client
+count. The harness sent 32 requests with a 64-token cap. ST denotes
+the safetensors test, with the provider exception described below.
 
 | Backend | GGUF c=1 | GGUF c=4 | GGUF c=8 | GGUF c=16 | ST c=1 | ST c=4 | ST c=8 | ST c=16 | GPU peak (GB) |
 |---|---|---|---|---|---|---|---|---|---|
 | `inferflux_cuda` | 103.4 | 163.8 | 265.8 | **332.7** | 47.7 | 143.8 | 206.2 | **338.2** | 5.5 GGUF loaded / 8.3-8.7 ST |
-| llama.cpp CUDA | **119.8** | **198.7** | **284.0** | 231.4 | 44.7 | 82.5 | 143.8 | 93.0¹ | 4.1 GGUF / 8.0 ST¹ |
+| InferFlux `llama_cpp_cuda` | 119.8 | **198.7** | **284.0** | 231.4 | 44.7 | 82.5 | 143.8 | 93.0¹ | 4.1 GGUF / 8.0 ST¹ |
 | vLLM | — | — | — | — | 36.9 | 160.2 | 336.0 | **675.3** | ~20.1 |
 | SGLang | — | — | — | — | 38.1 | 156.9 | 307.0 | **515.3** | 18.2-20.1 |
 | Ollama (local) | 121.3 | 124.1 | 124.2 | 123.1 | — | — | — | — | ~1.0 (run 2 sampled ~2.9 — attribution inconsistent) |
 | LM Studio | 115.4 | 71.7 | 76.2 | 75.0 | 115.8 | 75.2 | 73.0 | 71.5 | 2.9-3.1 |
 
-¹ llama.cpp cannot ingest safetensors directly; its ST cell runs an f16 GGUF
-sidecar of the same weights (llama.cpp's standard path for HF weights), so it
-measures llama.cpp at f16 — a different quantization than its own q4_k_m GGUF
-row. Throughput degrades from c=8 to c=16 (f16 KV pressure); run-to-run
-variance on this cell is the highest measured (c=16: 87.9-98.0).
+¹ The `llama_cpp_cuda` provider used an F16 GGUF sidecar for all ST
+columns. Its 16-client results ranged from 87.9 to 98.0 tok/s. The
+native provider used BF16 safetensors, so both the format and the
+execution path differed.
 
 | Category | Reading |
 |---|---|
-| Native CUDA serving at high concurrency (GGUF) | **Led the InferFlux llama_cpp_cuda provider at c=16 in both September runs** (avg 332.7 vs 231.4 = 1.44x; runs 1.38x and 1.49x). llama.cpp stays clearly ahead at c=1-4 (0.86x/0.82x) and led c=8 in every Sep 7 run on both harnesses (0.80-0.95x). |
-| GGUF memory | `inferflux_cuda` peak 5,478 MB vs llama.cpp 4,086 MB on the identical gguf-compare workload (**+1,392 MB**, down from +3,006 MB before the Sep 7 memory campaign). Ledger split: weights+shared MMQ layouts 2,660 MB, KV reserve 1,208 MB, workspaces ~275 MB. |
+| Native CUDA serving (GGUF) | At c=16 `inferflux_cuda` averaged 1.44× the throughput of the InferFlux `llama_cpp_cuda` provider (332.7 vs 231.4 tok/s). The latter led the two providers at c=1, 4 and 8. |
+| GGUF memory | The native CUDA ledger reported 5,478 MB versus 4,086 MB for `llama_cpp_cuda` on the GGUF comparison workload. The difference fell from 3,006 MB to 1,392 MB after the September memory changes. |
 | vs Ollama (GGUF) | Sep 7, RTX 4000 Ada, c=16 measured 332.7 vs 123.1 tok/s. The measured Ollama configuration stayed near 120–125 tok/s across the tested client counts. |
-| vs vLLM / SGLang (safetensors) | Still behind at concurrency but the gap narrowed: c=16 avg 338.2 vs vLLM 675.3 (**2.00x**) and SGLang 515.3 (**1.52x**) — was 2.37-2.70x on Sep 4. vLLM/SGLang scale ~14-18x from c=1; `inferflux_cuda` ~7x. Both engines also carry the memory bill: `inferflux_cuda` serves the same workload at **2.3-2.4x less GPU memory** (8.3-8.7 GB vs ~18.2-20.1 GB). |
-| vs llama.cpp on full-precision weights | `inferflux_cuda` **3.6x faster** at c=16 (338.2 vs 93.0, 2-run avg) on the same safetensors weights (llama.cpp via f16 GGUF sidecar — its highest-precision serving mode), and comparable memory (8.3-8.7 vs 8.0 GB). |
-| Output quality | 0 classified failures in every gguf-compare cell (24 measurements — the only harness that emits the field; 12 cells x 2 runs); GGUF semantic parity vs llama.cpp on this campaign's 64-token greedy generations: mean Jaccard ~0.55 / overlap ~0.69. |
-| Measurement caution | Run-to-run variance up to ~30% on this harness (c=4 GGUF swung 146-182 across runs). All cited numbers are 2-run averages; never cite a single run. |
-| Operator rigor | Production-grade: metrics, audit, RBAC, guardrails, health probes |
-| Architecture quality | RAII, DIP, strategy pattern; extensive unit test suite, 0 bare `catch(...)` |
+| Safetensors throughput and memory | At c=16, vLLM and SGLang delivered 2.00× and 1.52× the native CUDA throughput. Peak GPU usage was about 20.1 GB for vLLM, 18.2–20.1 GB for SGLang and 8.3–8.7 GB for native CUDA. The figures include each server's KV reservations. |
+| Response checks | The GGUF comparison recorded zero classified failures in 24 measurements. Mean Jaccard similarity was about 0.55 and overlap about 0.69. These scores cannot establish answer accuracy. |
+| Measurement caution | At c=4, GGUF rates varied from 146 to 182 tok/s across runs. Compare averages within the same workload. |
 
 ## 2) What the concurrency tests establish
 
 On the September GGUF battery, throughput at 16 clients relative to one
-client was about 3.22× for InferFlux, 1.01× for Ollama and 0.65× for LM
+client was about 3.22× for `inferflux_cuda`, 1.01× for Ollama and 0.65× for LM
 Studio. These ratios measure the tested installations. They cannot
 establish scheduling behavior or language runtime overhead. In particular,
 [Ollama supports parallel inference](https://docs.ollama.com/faq) when
@@ -190,19 +192,19 @@ wall-clock second and full-response latency at the same concurrency.
 | Trait | Why it matters |
 |---|---|
 | Two-CUDA-backend strategy | `inferflux_cuda` (native kernels) + `llama_cpp_cuda` (fallback) — separates innovation from compatibility |
-| Machine-visible backend identity | Policy, benchmarks, and automation see which kernel ran |
-| Production-grade native CUDA | FlashAttention-2, 50+ fused GEMV, CUDA graphs, repetition penalty kernel, chat template rendering |
-| Chat template auto-detection | ChatML/Llama/Mistral/Gemma, shared logic across both GGUF (`tokenizer.chat_template`) and safetensors (`tokenizer_config.json` / `chat_template.jinja`) — no manual config |
+| Machine-visible backend identity | Policy, benchmarks and automation can identify the provider that served a request |
+| Native CUDA | FlashAttention-2, fused GEMV, CUDA graphs, repetition penalty kernel, chat template rendering |
+| Chat template auto-detection | ChatML, Llama, Mistral and Gemma share logic across GGUF (`tokenizer.chat_template`) and safetensors (`tokenizer_config.json` or `chat_template.jinja`) |
 | GGUF metadata in /v1/models | Ollama-style model introspection via OpenAI-compatible API |
 
 ## 4) Remaining Gaps
 
 | Gap | Status |
 |---|---|
-| GPU memory overhead (+2.9 to +3.6 GB vs llama_cpp_cuda on GGUF, 2-run range) | **Resolved (Sep 7)**: root-caused via nsys memory trace and fixed in #108/#109/#110 — netted steady live 6,391 → 4,762 MB (−1,629 MB) with throughput parity-or-better. Residual vs llama.cpp is dominated by the worst-case KV reserve (see performance plan §4e-results). |
-| `inferflux_cuda` still behind llama_cpp_cuda at c=1-4 | Consistent both runs; the c=1-4 gap is the active competitive target |
+| GGUF memory overhead | Changes in #108–#110 reduced steady live allocations from 6,391 to 4,762 MB. The September 7 comparison still recorded a 1,392 MB difference between the providers. |
+| Native CUDA at 1–4 clients | `llama_cpp_cuda` led both September 7 runs at these client counts. |
 | c=8 crossover point is noisy | Don't rely on a specific c=8 ratio in either direction until more runs are collected |
-| `inferflux_cuda` behind vLLM/SGLang on full-precision safetensors | Narrowed to **1.52-2.00x at c=16** (Sep 7: 338 vs 515/675 tok/s; was 2.37-2.70x on Sep 4) while serving at 2.3-2.4x less GPU memory. Both rivals scale near-linearly (~14-18x c=1→c=16); `inferflux_cuda` ~7x. |
+| Native CUDA safetensors throughput | At 16 clients on September 7, vLLM and SGLang led native CUDA. A new comparison would need matched model, memory and scheduler settings. |
 | ~~`inferflux_cuda` safetensors output malformed / never stops~~ | **Fixed.** Byte-level BPE decode, chat-template rendering (now shared with GGUFTokenizer via `model/chat_template_renderer.{h,cpp}`), and config.json-based BOS/EOS fallback all landed together — see [benchmarks](benchmarks.md) for the full trace. |
 | Native structured output | Still delegates to llama.cpp parity backend |
 | GPU CI enforcement | Eight hosted checks protect `main`; trusted CUDA+ROCm release gate operational |
@@ -212,9 +214,8 @@ wall-clock second and full-response latency at the same concurrency.
 
 | Question | Answer |
 |---|---|
-| What can we claim? | Cite the [December local results](LOCAL_SERVING.md) with the model, serving engine, client count, workload and hardware. Include latency alongside throughput. |
-| What remains historical? | September CUDA, LM Studio, vLLM and SGLang figures used different configurations. The InferFlux llama.cpp provider and standalone llama-server are separate baselines. |
-| Developer pitch | "The performance of custom CUDA kernels with the compatibility of llama.cpp, in a single binary with OpenAI-compatible APIs" |
+| What can we claim? | Cite the [matched Qwen2.5 results](QWEN25_GPU_COMPARISON.md) with model, provider, GPU, client count, workload and cache settings. Include latency and memory alongside throughput. |
+| What remains historical? | Keep the [December Ollama measurements](LOCAL_SERVING.md) and September results with their original configurations. The InferFlux llama.cpp provider and standalone llama-server are separate baselines. |
 
 ## 6) References
 

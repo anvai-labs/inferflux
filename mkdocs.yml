@@ -99,7 +99,9 @@ nav:
       - Startup Advisor: STARTUP_ADVISOR.md
       - Release Process: ReleaseProcess.md
   - Benchmarks:
-      - Local GGUF and BF16 serving: LOCAL_SERVING.md
+      - Qwen2.5 3B on AMD and NVIDIA: QWEN25_GPU_COMPARISON.md
+      - Prompt reuse and cache controls: CACHE_BENCHMARK.md
+      - Earlier GGUF and BF16 serving: LOCAL_SERVING.md
       - benchmarks.md
       - Competitive Positioning: COMPETITIVE_POSITIONING.md
   - Architecture:
