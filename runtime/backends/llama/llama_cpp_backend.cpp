@@ -7,6 +7,7 @@
 #include "server/metrics/metrics.h"
 #include <cctype>
 
+#include "runtime/backends/llama/llama_batch_order.h"
 #include "runtime/backends/llama/llama_context_config.h"
 #include "runtime/backends/llama/llama_device_placement.h"
 #include <llama.h>
@@ -1581,11 +1582,14 @@ LlamaCppBackend::ExecuteUnifiedBatch(
     return results;
   }
 
-  llama_batch batch = llama_batch_init(total_tokens, 0, 1);
+  const auto order = LlamaDecodeOrder(inputs);
   std::vector<int> logit_indices(inputs.size(), -1);
+  llama_batch batch = llama_batch_init(total_tokens, 0, 1);
   int token_offset = 0;
 
-  for (std::size_t i = 0; i < inputs.size(); ++i) {
+  // Only the physical rows move. Index logits and sample in request order.
+  for (std::size_t row = 0; row < inputs.size(); ++row) {
+    const auto i = order.empty() ? row : order[row];
     const auto &inp = inputs[i];
     if (inp.tokens.empty())
       continue;
