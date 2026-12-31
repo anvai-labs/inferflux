@@ -71,6 +71,7 @@ graph TD
 | User workflows | [UserGuide](UserGuide.md) |
 | Incident triage | [Troubleshooting](Troubleshooting.md) |
 | Release process | [ReleaseProcess](ReleaseProcess.md) |
+| InferFlux v0.7.0 | [Changes and upgrade guide](releases/v0.7.0.md) |
 | Installer/package flow | [Quickstart](Quickstart.md) |
 | Startup sizing recommendations | [STARTUP_ADVISOR](STARTUP_ADVISOR.md) |
 | GGUF smoke validation | `scripts/README.md` (GGUF native smoke) |

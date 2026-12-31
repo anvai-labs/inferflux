@@ -79,7 +79,7 @@ The diagram follows a single group with optional decode refill.
 flowchart TD
     Q["Rank requests and check routing"] --> T["Count rendered prompt pages after prefix reuse"]
     T --> V{"Enough free pages?"}
-    V -->|No| W["Grow within the host limit, then try swapping if needed"]
+    V -->|No| W["Grow if the request fits under the host limit"]
     W --> G{"Sequence slot and scheduler pages available?"}
     V -->|Yes| G
     G -->|Yes| P["Reserve resources and prefill prompts"]
@@ -108,7 +108,7 @@ limits of the performance evidence.
 Client concurrency and the width of a GPU decode step are separate
 measurements. A request needs a sequence slot and enough logical pages
 to enter phased execution. With eight new 1,024-token prompts, the
-scheduler requests 520 pages before prefix reuse or swapping. With a fixed
+scheduler requests 520 pages before prefix reuse. With a fixed
 256-page limit we observed individual generation on the llama.cpp providers.
 Check the [page sizing rule](CONFIG_REFERENCE.md#kv-cache) and the
 decode step counters when increasing the prompt length. The
@@ -118,8 +118,9 @@ compare individual and phased execution on the same GPUs.
 The paged cache checks aggregate demand under a mutex. When a request
 fits within the configured ceiling, the cache extends the page table,
 CLOCK reference bits and host swap handles before returning page IDs.
-Live IDs remain stable. Above the ceiling, the scheduler retains its
-swap and individual generation paths. Extra data buffers are released
+Live IDs remain stable. If a request still cannot reserve its pages, it runs
+individually. Other rows keep their pages through execution because they
+will finish without returning to the queue for swap-in. Extra buffers are released
 on the last reference. The table can stay large without keeping all
 those buffers allocated. In the [automatic growth experiment](LOCAL_SERVING.md#automatic-page-growth),
 capacity rose from 32 to 153 to 585 pages on both GPUs. At 1,024 tokens
