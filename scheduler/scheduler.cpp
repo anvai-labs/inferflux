@@ -124,12 +124,12 @@ struct PrefixReusePlan {
 
 // Clamp a warm-prefix lookup to the live prompt, replay one suffix token on
 // exact hits to refresh logits, and copy the donor KV into the target
-// sequence (session-warm state needs no copy). Shared by the deferred and
+// sequence (resident state needs no copy). Shared by the deferred and
 // direct phased-prefill paths in ProcessBatch; previously an exact duplicate.
 PrefixReusePlan ResolvePrefixReuse(const InferenceRequest &inf,
                                    LlamaCppBackend *backend, bool prefix_hit,
                                    int matched_tokens, int cached_seq_id,
-                                   int seq_id, bool reused_session_state) {
+                                   int seq_id, bool resident_prefix) {
   PrefixReusePlan plan;
   if (!(prefix_hit && matched_tokens > 0 && cached_seq_id >= 0)) {
     return plan;
@@ -144,7 +144,7 @@ PrefixReusePlan ResolvePrefixReuse(const InferenceRequest &inf,
     // zero-token decode continuations.
     plan.prefill_start = static_cast<int>(inf.bpe_prompt_tokens.size()) - 1;
   }
-  if (!reused_session_state) {
+  if (!resident_prefix) {
     plan.copied_prefix =
         backend->CopySequencePrefix(cached_seq_id, seq_id, plan.prefill_start);
     if (!plan.copied_prefix) {
@@ -864,9 +864,9 @@ Scheduler::Scheduler(SimpleTokenizer &tokenizer,
   tuning.decode_burst_tokens = config_.decode_burst_tokens;
   tuning.chunked_prefill_tokens = config_.chunked_prefill_tokens;
   tuning.mixed_prefill_budget_ratio = config_.mixed_prefill_budget_ratio;
-  executor_ =
-      std::make_unique<BatchExecutor>(&tokenizer_, device_, cache_, router_,
-                                      speculative_decoder_, tuning, metrics_);
+  executor_ = std::make_unique<BatchExecutor>(&tokenizer_, device_, cache_,
+                                              router_, speculative_decoder_,
+                                              tuning, metrics_, prefix_cache_);
 
   // Initialize sequence slot manager for universal KV cache tracking.
   slot_manager_ =
@@ -2028,8 +2028,8 @@ Scheduler::BuildBatchLocked(const RefillBudget *refill) {
       }
 
       RadixLookupResult lookup;
-      const bool hit =
-          prefix_cache_->Lookup(*tokens, backend_hint.get(), &lookup);
+      const bool hit = prefix_cache_->Lookup(*tokens, backend_hint.get(),
+                                             &lookup, inf.cache_subject);
       const bool affinity_hit = hit && lookup.matched_tokens > 0;
       metrics_->RecordPrefixAffinityProbe(
           affinity_hit, affinity_hit ? lookup.matched_tokens : 0);
@@ -2462,8 +2462,9 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
             inf.bpe_prompt_tokens.size() >= kMinPrefixTokens;
         if (!reused_session_state && prefix_cache_ && !bypass_radix) {
           RadixLookupResult lookup;
-          prefix_hit = prefix_cache_->Lookup(
-              inf.bpe_prompt_tokens, pending->resolved_backend.get(), &lookup);
+          prefix_hit = prefix_cache_->Lookup(inf.bpe_prompt_tokens,
+                                             pending->resolved_backend.get(),
+                                             &lookup, inf.cache_subject);
           cached_blocks = std::move(lookup.block_table);
           cached_seq_id = lookup.sequence_id;
           matched_tokens = lookup.matched_tokens;
@@ -2549,15 +2550,37 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
             reused_session_state ? cached_seq_generation : 0;
         int evicted_sequences = 0;
         std::vector<int> retired_donor_sequences;
+        const int capacity = pending->resolved_backend->SequenceCapacity();
+        const auto request_id = static_cast<int64_t>(pending->sequence);
+        // At capacity a copy would displace another row's donor. Transfer
+        // the matched slot and its existing page references as one claim.
+        // Only an exact, fully backed prompt can skip fresh reservations.
+        const bool transferred =
+            prefix_hit && !reused_session_state &&
+            !RequestUsesSessionHandle(inf) &&
+            !BackendUsesSplitDecodeWorkers(pending->resolved_backend) &&
+            matched_tokens == static_cast<int>(prompt_len) &&
+            warm_blocks == total_blocks_needed && !cached_blocks.empty() &&
+            !pending->resolved_backend->SupportsAsyncUnifiedBatch() &&
+            pending->resolved_backend->SupportsInPlacePrefixReuse() &&
+            prefix_cache_->TransferExact(
+                inf.bpe_prompt_tokens, pending->resolved_backend.get(),
+                cached_seq_id, cached_blocks,
+                [&](uint64_t generation) {
+                  auto lease = slot_manager_->RebindCompletedIfFull(
+                      {cached_seq_id, generation, -1}, request_id, capacity);
+                  if (!lease)
+                    return false;
+                  seq_generation = lease->generation;
+                  return true;
+                },
+                inf.cache_subject);
+        const bool resident_prefix = reused_session_state || transferred;
         int seq_id =
-            reused_session_state
+            resident_prefix
                 ? cached_seq_id
-                : AllocSeqSlot(
-                      static_cast<int64_t>(pending->sequence), &seq_generation,
-                      pending->resolved_backend
-                          ? pending->resolved_backend->SequenceCapacity()
-                          : 0,
-                      &evicted_sequences, &retired_donor_sequences);
+                : AllocSeqSlot(request_id, &seq_generation, capacity,
+                               &evicted_sequences, &retired_donor_sequences);
         // Give slots back to admission after a cold, saturated wave. A
         // useful prefix, a single request or a batch with spare capacity
         // still seeds the cache. The next wave can donate again.
@@ -2633,9 +2656,9 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
 
         if (can_admit) {
           if (cache_) {
-            // Prefix cache warm blocks need a scheduler ref. Session-owned
-            // warm blocks already have a dedicated lease-owned ref.
-            if (!reused_session_state) {
+            // Copied prefixes need a scheduler ref. A retained session or
+            // transferred donor already owns one reference per block.
+            if (!resident_prefix) {
               cache_->AcquireBlocks(cached_blocks);
             }
             inf.block_table = std::move(cached_blocks);
@@ -2672,7 +2695,7 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
           if (can_defer_to_unified_prefill) {
             const PrefixReusePlan reuse = ResolvePrefixReuse(
                 inf, pending->resolved_backend.get(), prefix_hit,
-                matched_tokens, cached_seq_id, seq_id, reused_session_state);
+                matched_tokens, cached_seq_id, seq_id, resident_prefix);
             const int prefill_start =
                 mix_refill
                     ? PreparePrefillOffset(pending->resolved_backend.get(),
@@ -2702,7 +2725,7 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
           } else {
             const auto reuse = ResolvePrefixReuse(
                 inf, pending->resolved_backend.get(), prefix_hit,
-                matched_tokens, cached_seq_id, seq_id, reused_session_state);
+                matched_tokens, cached_seq_id, seq_id, resident_prefix);
             ExecutionTimer prefill_timer;
             const int offset =
                 inf.bpe_prompt_tokens.empty()
@@ -3271,9 +3294,23 @@ void Scheduler::CompleteLocalRequest(
       // block_table) the trie owns nothing, so the slot must be freed
       // normally below — otherwise the slot parks in kDecoding with its KV
       // intact and later hands out stale positions (issue #161).
-      donated = prefix_cache_->Insert(
-          inference->bpe_prompt_tokens, inference->block_table,
-          inference->sequence_id, pending->resolved_backend);
+      // Publish a reclaimable generation only once the slot is complete.
+      // Other backends continue to donate copy-only sequences.
+      const bool transferable =
+          pending->resolved_backend &&
+          !BackendUsesSplitDecodeWorkers(pending->resolved_backend) &&
+          !pending->resolved_backend->SupportsAsyncUnifiedBatch() &&
+          pending->resolved_backend->SupportsInPlacePrefixReuse();
+      if (!transferable ||
+          slot_manager_->MarkCompleted(
+              {inference->sequence_id, inference->sequence_generation, -1},
+              inference->n_past)) {
+        donated = prefix_cache_->Insert(
+            inference->bpe_prompt_tokens, inference->block_table,
+            inference->sequence_id, pending->resolved_backend,
+            transferable ? inference->sequence_generation : 0,
+            inference->cache_subject);
+      }
       if (!donated && cache_) {
         cache_->ReleaseBlocksRef(inference->block_table);
       }

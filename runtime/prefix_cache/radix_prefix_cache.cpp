@@ -71,7 +71,8 @@ RadixPrefixMemorySnapshot RadixPrefixCache::MemorySnapshot() const {
 
 bool RadixPrefixCache::Lookup(const std::vector<int> &tokens,
                               BackendInterface *backend,
-                              RadixLookupResult *result) {
+                              RadixLookupResult *result,
+                              const std::string &subject) {
   if (result) {
     result->block_table.clear();
     result->sequence_id = -1;
@@ -120,13 +121,17 @@ bool RadixPrefixCache::Lookup(const std::vector<int> &tokens,
     offset += common;
     node = child;
     node_hit = true;
-    if (node->sequence_id >= 0) {
+    if (node->sequence_id >= 0 && node->subject == subject) {
       last_seq_id = node->sequence_id;
       last_seq_tokens = static_cast<int>(offset);
       // Each donor owns a complete sequence table. Ancestors may reference
       // different physical prefixes; concatenating tables duplicates blocks.
       blocks = node->block_table;
     }
+    // Another subject may own a longer prompt below this node. Continue
+    // traversal without touching the unrelated donor's LRU priority.
+    if (node->sequence_id >= 0 && node->subject != subject)
+      continue;
     // Relaxed atomics: Lookup runs under the SHARED lock, so the touch must
     // not tear (previously ++clock_ and last_used were plain uint64_t — a
     // data race with any second Lookup caller). Approximate ordering is all
@@ -174,14 +179,21 @@ void RadixPrefixCache::SplitEdge(RadixNode *parent, const SplitEdgeSpec &spec) {
   size_++;
 }
 
-bool RadixPrefixCache::Insert(
-    const std::vector<int> &tokens, const std::vector<int> &block_table,
-    int sequence_id, const std::shared_ptr<BackendInterface> &backend) {
+bool RadixPrefixCache::Insert(const std::vector<int> &tokens,
+                              const std::vector<int> &block_table,
+                              int sequence_id,
+                              const std::shared_ptr<BackendInterface> &backend,
+                              uint64_t sequence_generation,
+                              const std::string &subject) {
   if (capacity_ == 0 || tokens.empty() || block_table.empty()) {
     return false;
   }
 
   std::unique_lock<std::shared_mutex> lock(mutex_);
+  // An admin warm request has no backend lease. Never evict or replace
+  // a live donor during scheduler admission, and never adopt caller page IDs.
+  if (sequence_id < 0 && live_sequences_ != 0)
+    return false;
 
   RadixNode *node = root_.get();
   std::size_t offset = 0;
@@ -199,9 +211,12 @@ bool RadixPrefixCache::Insert(
       // The scheduler transfers one reference for EVERY donated block.
       // Keeping only suffix blocks loses ownership of the prefix references
       // when an edge splits, eventually exhausting the paged cache.
-      leaf->block_table = block_table;
+      if (sequence_id >= 0)
+        leaf->block_table = block_table;
+      leaf->subject = subject;
 
       leaf->sequence_id = sequence_id;
+      leaf->sequence_generation = sequence_generation;
       leaf->backend = backend;
       if (sequence_id >= 0)
         live_sequences_++;
@@ -238,7 +253,9 @@ bool RadixPrefixCache::Insert(
   if (kv_cache_ && !node->block_table.empty()) {
     kv_cache_->ReleaseBlocksRef(node->block_table);
   }
-  node->block_table = block_table;
+  if (sequence_id >= 0)
+    node->block_table = block_table;
+  node->subject = subject;
 
   // Re-donation overwrites the previous donor's claim on this node. Free the
   // old donor's backend KV and release its slot first — otherwise the old
@@ -257,12 +274,40 @@ bool RadixPrefixCache::Insert(
   }
 
   node->sequence_id = sequence_id;
+  node->sequence_generation = sequence_generation;
   node->backend = backend;
   if (sequence_id >= 0 && sequence_id != old_donor) {
     live_sequences_++;
   }
   node->last_used.store(clock_.fetch_add(1, std::memory_order_relaxed) + 1,
                         std::memory_order_relaxed);
+  return true;
+}
+
+bool RadixPrefixCache::TransferExact(const std::vector<int> &tokens,
+                                     BackendInterface *backend, int sequence_id,
+                                     const std::vector<int> &blocks,
+                                     const std::function<bool(uint64_t)> &claim,
+                                     const std::string &subject) {
+  if (!backend || sequence_id < 0 || blocks.empty() || !claim)
+    return false;
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  RadixNode *node = root_.get();
+  for (std::size_t offset = 0; offset < tokens.size();) {
+    const auto it = node->children.find(tokens[offset]);
+    if (it == node->children.end())
+      return false;
+    node = it->second.get();
+    if (CommonPrefixLength(node->edge, tokens, offset) != node->edge.size())
+      return false;
+    offset += node->edge.size();
+  }
+  if (node->sequence_id != sequence_id || !node->sequence_generation ||
+      node->backend.lock().get() != backend || node->block_table != blocks ||
+      node->subject != subject || !claim(node->sequence_generation))
+    return false;
+  // Unlike eviction, ownership moves without releasing pages or KV.
+  DetachSequenceLocked(node);
   return true;
 }
 
@@ -339,6 +384,30 @@ bool RadixPrefixCache::EvictOneSequenceLocked(int *retired_sequence_id) {
   if (retired_sequence_id) {
     *retired_sequence_id = victim->sequence_id;
   }
+  EvictSequenceLocked(victim);
+  return true;
+}
+
+void RadixPrefixCache::EvictSequence(BackendInterface *backend,
+                                     int sequence_id) {
+  if (!backend || sequence_id < 0)
+    return;
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  if (!live_sequences_)
+    return;
+  std::vector<std::pair<uint64_t, RadixNode *>> matches;
+  CollectNodes(
+      root_.get(),
+      [&](const RadixNode *node) {
+        return node->sequence_id == sequence_id &&
+               node->backend.lock().get() == backend;
+      },
+      matches);
+  for (const auto &match : matches)
+    EvictSequenceLocked(match.second);
+}
+
+void RadixPrefixCache::EvictSequenceLocked(RadixNode *victim) {
   auto locked_be = victim->backend.lock();
   if (locked_be) {
     locked_be->FreeSequence(victim->sequence_id);
@@ -351,9 +420,16 @@ bool RadixPrefixCache::EvictOneSequenceLocked(int *retired_sequence_id) {
   if (kv_cache_ && !victim->block_table.empty()) {
     kv_cache_->ReleaseBlocksRef(victim->block_table);
   }
+  DetachSequenceLocked(victim);
+}
+
+void RadixPrefixCache::DetachSequenceLocked(RadixNode *victim) {
   victim->block_table.clear();
 
   victim->sequence_id = -1;
+  victim->sequence_generation = 0;
+  victim->subject.clear();
+  victim->backend.reset();
   live_sequences_--;
 
   // Prune childless husks so Lookup does not walk (and overclaim matched
@@ -364,7 +440,6 @@ bool RadixPrefixCache::EvictOneSequenceLocked(int *retired_sequence_id) {
     victim->parent->children.erase(first_token);
     size_--;
   }
-  return true;
 }
 
 } // namespace inferflux

@@ -55,7 +55,8 @@ public:
                 std::shared_ptr<PagedKVCache> cache,
                 std::shared_ptr<ModelRouter> router,
                 std::shared_ptr<SpeculativeDecoder> speculative_decoder,
-                UnifiedBatchTuning tuning, MetricsRegistry *metrics = nullptr);
+                UnifiedBatchTuning tuning, MetricsRegistry *metrics = nullptr,
+                std::shared_ptr<RadixPrefixCache> prefix_cache = nullptr);
 
   std::vector<InferenceResult> ExecuteBatch(
       const RequestBatch &batch,
@@ -127,6 +128,7 @@ private:
   std::shared_ptr<SpeculativeDecoder> speculative_decoder_;
   UnifiedBatchTuning tuning_;
   MetricsRegistry &metrics_;
+  std::shared_ptr<RadixPrefixCache> prefix_cache_;
 };
 
 } // namespace inferflux

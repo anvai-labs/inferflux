@@ -454,12 +454,14 @@ BatchExecutor::BatchExecutor(
     SimpleTokenizer *tokenizer, std::shared_ptr<CPUDeviceContext> device,
     std::shared_ptr<PagedKVCache> cache, std::shared_ptr<ModelRouter> router,
     std::shared_ptr<SpeculativeDecoder> speculative_decoder,
-    UnifiedBatchTuning tuning, MetricsRegistry *metrics)
+    UnifiedBatchTuning tuning, MetricsRegistry *metrics,
+    std::shared_ptr<RadixPrefixCache> prefix_cache)
     : tokenizer_(tokenizer), device_(std::move(device)),
       cache_(std::move(cache)), router_(std::move(router)),
       speculative_decoder_(std::move(speculative_decoder)),
       tuning_(NormalizeUnifiedBatchTuning(tuning)),
-      metrics_(metrics ? *metrics : GlobalMetrics()) {}
+      metrics_(metrics ? *metrics : GlobalMetrics()),
+      prefix_cache_(std::move(prefix_cache)) {}
 
 std::vector<InferenceResult> BatchExecutor::ExecuteBatch(
     const RequestBatch &batch,
@@ -550,7 +552,22 @@ void BatchExecutor::ExecuteBatch(
                         .dump());
         }};
         try {
-          return ExecuteBatch(group.batch, group.backends);
+          auto results = ExecuteBatch(group.batch, group.backends);
+          // Cross-device delivery is deferred until all groups join. A full
+          // generation in this group may have overwritten sequence zero
+          // after phased decode but before the scheduler receives its row.
+          for (size_t i = 0; i < group.batch.requests.size(); ++i) {
+            auto *row = group.batch.requests[i];
+            if (row->sequence_id != 0 || !row->cache_prefill_complete)
+              continue;
+            for (size_t j = 0; j < group.batch.requests.size(); ++j) {
+              const auto &path = group.batch.requests[j]->cache_execution_path;
+              if (group.backends[j] == group.backends[i] &&
+                  (path == "full_generate" || path == "full_generate_images"))
+                row->cache_prefill_complete = false;
+            }
+          }
+          return results;
         } catch (const std::exception &) {
           std::vector<InferenceResult> failed(group.batch.requests.size());
           for (size_t i = 0; i < failed.size(); ++i) {
@@ -798,6 +815,13 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
       return outcome;
     }
   }
+
+  // Full generation (including image and speculative fallback) writes
+  // sequence zero independently of the scheduler's lease pool.
+  if (prefix_cache_ && backend_ready &&
+      (inference.n_past < 0 || inference.sequence_id < 0 ||
+       (speculative_decoder_ && speculative_decoder_->Enabled())))
+    prefix_cache_->EvictSequence(backend.get(), 0);
 
   int kv_page = -1;
   if (cache_) {

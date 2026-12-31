@@ -104,7 +104,24 @@ SequenceSlotManager::AcquireLease(int64_t request_id, int sequence_capacity) {
   if (!slot)
     return std::nullopt;
 
-  auto &entry = slots_[*slot];
+  return BindSlotLocked(*slot, request_id);
+}
+
+std::optional<SequenceLease> SequenceSlotManager::RebindCompletedIfFull(
+    const SequenceLease &donor, int64_t request_id, int sequence_capacity) {
+  std::unique_lock<std::shared_mutex> lock;
+  if (!LockAndValidateLease(donor, {SequenceState::kCompleted}, lock) ||
+      donor.slot_id >= sequence_capacity)
+    return std::nullopt;
+  ReapRetiredSlotsLocked(std::chrono::steady_clock::now());
+  if (FindFreeSlot(sequence_capacity))
+    return std::nullopt;
+  return BindSlotLocked(donor.slot_id, request_id);
+}
+
+SequenceLease SequenceSlotManager::BindSlotLocked(int slot_id,
+                                                  int64_t request_id) {
+  auto &entry = slots_[slot_id];
   const auto now = std::chrono::steady_clock::now();
   ++entry.generation;
   entry.state = SequenceState::kPrefilling;
@@ -116,13 +133,13 @@ SequenceSlotManager::AcquireLease(int64_t request_id, int sequence_capacity) {
   entry.token_count = 0;
 
   log::Debug("slot_manager",
-             "Acquired slot " + std::to_string(*slot) +
+             "Acquired slot " + std::to_string(slot_id) +
                  " gen=" + std::to_string(entry.generation) + " for request " +
                  std::to_string(request_id) + " (free slots: " +
                  std::to_string(GetFreeSlotCountLocked()) + ")");
   LogSlotEvent("acquire", entry);
 
-  return SequenceLease{*slot, entry.generation, request_id};
+  return SequenceLease{slot_id, entry.generation, request_id};
 }
 
 std::optional<int> SequenceSlotManager::AcquireSlot(int64_t request_id) {

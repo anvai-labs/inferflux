@@ -6,6 +6,33 @@
 namespace inferflux {
 namespace scheduler {
 
+TEST_CASE("Retained slots can change ownership only under pressure",
+          "[slot_manager][prefix_transfer]") {
+  SequenceSlotManager slots(2);
+  const auto donor = slots.AcquireLease(1);
+  REQUIRE(donor);
+  // Even when saturated, an active decoder is never a donor.
+  REQUIRE_FALSE(slots.RebindCompletedIfFull(*donor, 2, 1));
+  REQUIRE(slots.MarkCompleted(*donor, 40));
+  REQUIRE_FALSE(slots.RebindCompletedIfFull(*donor, 2, 2));
+  const auto peer = slots.AcquireLease(3);
+  REQUIRE(peer);
+  REQUIRE_FALSE(slots.RebindCompletedIfFull(*donor, 2, 0));
+  REQUIRE(slots.MarkCompleted(*peer, 40));
+  REQUIRE_FALSE(slots.RebindCompletedIfFull(*peer, 4, 1));
+  const auto rebound = slots.RebindCompletedIfFull(*donor, 2, 2);
+  REQUIRE(rebound);
+  CHECK(rebound->slot_id == donor->slot_id);
+  CHECK(rebound->generation > donor->generation);
+  CHECK(slots.IsLiveLease(*rebound));
+  CHECK_FALSE(slots.ReleaseLease(*donor));
+  REQUIRE(slots.MarkCompleted(*rebound, 40));
+  CHECK_FALSE(slots.RebindCompletedIfFull(*donor, 4, 2));
+  REQUIRE(slots.RetireLease(*rebound, SequenceRetireFence::Pending()));
+  CHECK_FALSE(slots.RebindCompletedIfFull(*rebound, 4, 2));
+  CHECK(slots.GetRetiringSlotCount() == 1);
+}
+
 TEST_CASE("SequenceSlotManager basic operations", "[slot_manager]") {
   SequenceSlotManager manager(16);
 

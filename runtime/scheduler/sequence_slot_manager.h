@@ -241,6 +241,12 @@ public:
   bool RestoreLease(const SequenceLease &lease, int64_t request_id,
                     int sequence_id, int token_count);
 
+  // A completed radix donor may become the requesting sequence when no
+  // other slot is available. Rebinding invalidates the old generation.
+  std::optional<SequenceLease> RebindCompletedIfFull(const SequenceLease &donor,
+                                                     int64_t request_id,
+                                                     int sequence_capacity);
+
   /**
    * @brief Set maximum slot count (requires reinitialization)
    * @param max_slots New maximum slot count
@@ -295,6 +301,7 @@ private:
    * @return Slot ID if found, nullopt if all slots in use
    */
   std::optional<int> FindFreeSlot(int sequence_capacity);
+  SequenceLease BindSlotLocked(int slot_id, int64_t request_id);
   SequenceSlot *
   LockAndValidateLease(const SequenceLease &lease,
                        std::initializer_list<SequenceState> accepted,
