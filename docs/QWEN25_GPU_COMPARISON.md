@@ -18,7 +18,11 @@ on AMD and 22.8% higher on NVIDIA with sampled GPU peaks within 6 MiB
 of the other server on each card. Standalone llama-server led on 40-token
 prompts and exact live repeats on both cards. These tests compare HTTP
 serving paths using the same inference libraries. They do not isolate the
-effect of the scheduler or compare native CUDA, Ollama or other models.
+effect of the scheduler. Native CUDA and other models are outside this test.
+
+The [Ollama and LM Studio follow-up](#ollama-and-lm-studio) runs the
+same prompts with reuse available on all servers. It has its own measurements
+for InferFlux and llama-server. Use that table for comparisons across apps.
 
 ## New prompts
 
@@ -222,3 +226,169 @@ fi
 
 For an independent answer check, use a new InferFlux process and follow
 the [shuffled order-number test](CACHE_BENCHMARK.md#check-that-replies-stay-with-their-requests).
+
+## Ollama and LM Studio
+
+This follow-up uses the same Qwen2.5 3B Instruct Q4_K_M file and
+request texts as the first comparison. We verified the model hash
+and repeated the InferFlux and standalone runs with live reuse enabled.
+These are separate measurements at InferFlux commit `2f76555e1`.
+
+At eight clients with changing 1,024-token prompts, **InferFlux averaged
+28.6% higher throughput than Ollama on AMD and 28.1% higher on NVIDIA**.
+Sampled GPU memory above idle was 26 MiB lower for InferFlux than
+for Ollama on both cards. This small difference may reflect sampling.
+Standalone llama-server beat InferFlux on 40-token prompts and exact
+repeats on both GPUs. The order changed with the workload.
+
+The apps handled shared text differently. For those 1,024-token requests,
+InferFlux reported zero reused tokens and standalone llama-server reported
+0.59% reuse. Ollama's runner logged 842 prompt tokens evaluated per request
+after the 256-token test. For exact repeats it logged one token evaluated.
+We did not infer reuse from missing API fields.
+
+We measured 2,800 responses across 14 loads, including 2,352 fixed-length
+replies. Each configuration ran twice on the same workstation. We tested
+Ollama first, then reversed the order of the InferFlux and llama-server
+configurations between rounds, and ran LM Studio last. We did not
+randomize the entire sequence. The installed LM Studio runtime selected
+CUDA on Windows. We left this setting unchanged, so there is no AMD result
+for LM Studio. Driver, operating system, cache layout and server differences
+all affect the comparison.
+
+### Eight clients with reuse available
+
+The first three columns of rates use different prompts at each length.
+The last column repeats each client's 1,024-token warmup prompt verbatim.
+All rates are aggregate output tokens/s with 32 generated tokens per reply.
+We report the arithmetic mean of four pass rates, giving each pass equal
+weight regardless of duration.
+
+| GPU | Server | 40 tokens | 256 tokens | 1,024 tokens | 1,024 repeated |
+| --- | --- | ---: | ---: | ---: | ---: |
+| R9700 | InferFlux | 561.20 | 320.44 | 164.48 | 622.93 |
+| R9700 | llama-server | 652.67 | 331.37 | 125.94 | 660.59 |
+| R9700 | Ollama | 473.99 | 278.43 | 127.91 | 359.28 |
+| RTX 4000 Ada | InferFlux | 500.49 | 346.52 | 176.75 | 532.04 |
+| RTX 4000 Ada | llama-server | 586.37 | 342.73 | 148.86 | 570.43 |
+| RTX 4000 Ada | Ollama | 471.60 | 291.67 | 137.99 | 378.08 |
+| RTX 4000 Ada | LM Studio | 174.42 | 147.21 | 40.03 | 23.80 |
+
+**LM Studio logged delays during exact repeats.** The two timed
+eight-client waves took 5.74 and 52.27 seconds on the first load and
+6.22 and 56.81 seconds on the second. LM Studio logged one prompt token
+evaluated per reply and individual prompt-cache updates above eight
+seconds on both loads. We include this time because the client waited
+for it. The measurements cannot isolate the cause or establish typical
+performance for other LM Studio configurations. Two extra waves on a
+fresh load without memory sampling took 39.54 and 59.23 seconds. These
+16 responses are separate from the main results.
+
+LM Studio also varied on changing 1,024-token prompts. Its four waves
+took 3.88, 17.66, 3.91 and 18.26 seconds. Dividing all output tokens by
+the sum of the four durations gives 23.43 tokens/s for changing prompts
+and 8.46 tokens/s for exact repeats. These rates give longer passes
+more weight and better describe elapsed time for the full sequence.
+
+Results also varied between starts on the other servers. For example,
+at eight clients and 256 input tokens on the R9700, InferFlux averaged
+385.78 and 255.10 tokens/s across its two starts. Close rankings and
+single runs are weak evidence for choosing a server.
+
+### Latency and memory at 1,024 input tokens
+
+These are the eight-client results for changing prompts. Each start
+column gives the mean of two timed passes in output tokens/s. The p95 is
+pooled across 32 requests. Memory columns give sampled peaks in MiB.
+The GPU column measures dedicated adapter memory above idle. Host memory
+uses RSS in WSL2 and Windows working set for LM Studio.
+
+| GPU | Server | Starts A / B | p95 s | GPU MiB | Host MiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| R9700 | InferFlux | 167.41 / 161.55 | 1.586 | 2,698 | 616 |
+| R9700 | llama-server | 138.27 / 113.61 | 2.316 | 2,705 | 619 |
+| R9700 | Ollama | 129.62 / 126.20 | 2.100 | 2,724 | 2,636 |
+| RTX 4000 Ada | InferFlux | 178.99 / 174.51 | 1.510 | 2,666 | 681 |
+| RTX 4000 Ada | llama-server | 148.77 / 148.95 | 1.723 | 2,670 | 688 |
+| RTX 4000 Ada | Ollama | 137.38 / 138.61 | 1.919 | 2,692 | 2,780 |
+| RTX 4000 Ada | LM Studio | 40.28 / 39.78 | 18.227 | 2,934 | 5,236 |
+
+### One and four clients
+
+Changing prompts use eight requests per pass. Each pair gives aggregate
+output tokens/s at **one / four clients**. The four-client repeat test
+followed the eight-client repeat test immediately. The last column
+shows both four-client repeat start means. This order matters
+for [the four-client slowdown](#why-the-four-client-result-needs-a-separate-check).
+
+| GPU | Server | 40 tokens | 256 tokens | 1,024 tokens | Repeat at 4 | Repeat starts A / B |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| R9700 | InferFlux | 107.33 / 310.26 | 99.16 / 234.89 | 73.57 / 131.43 | 270.68 | 212.15 / 329.21 |
+| R9700 | llama-server | 126.51 / 376.83 | 108.44 / 177.60 | 77.46 / 113.97 | 177.35 | 222.27 / 132.43 |
+| R9700 | Ollama | 115.32 / 309.85 | 104.21 / 220.50 | 72.25 / 111.43 | 268.72 | 262.34 / 275.11 |
+| RTX 4000 Ada | InferFlux | 98.86 / 286.33 | 91.82 / 230.69 | 71.74 / 140.56 | 115.75 | 116.85 / 114.64 |
+| RTX 4000 Ada | llama-server | 115.97 / 349.90 | 107.38 / 208.32 | 80.59 / 137.02 | 234.54 | 343.15 / 125.93 |
+| RTX 4000 Ada | Ollama | 105.96 / 303.43 | 98.66 / 228.19 | 72.80 / 126.30 | 276.61 | 272.83 / 280.40 |
+| RTX 4000 Ada | LM Studio | 83.01 / 139.24 | 79.34 / 122.05 | 27.98 / 45.88 | 7.28 | 6.89 / 7.68 |
+
+### Mixed questions at eight clients
+
+Each configuration answered 64 questions. We scored only the 32 with
+exact labels. This is a small format-sensitive check. Compare requests/s
+here because generation can stop before the 48-token limit.
+
+| GPU | Server | Requests/s | p95 s | Exact | GPU MiB | Host MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| R9700 | InferFlux | 10.688 | 0.803 | 18/32 | 2,698 | 616 |
+| R9700 | llama-server | 9.532 | 0.944 | 18/32 | 2,705 | 617 |
+| R9700 | Ollama | 9.467 | 1.040 | 19/32 | 2,724 | 3,362 |
+| RTX 4000 Ada | InferFlux | 9.515 | 0.936 | 18/32 | 2,666 | 681 |
+| RTX 4000 Ada | llama-server | 9.198 | 0.962 | 18/32 | 2,670 | 688 |
+| RTX 4000 Ada | Ollama | 8.100 | 1.165 | 19/32 | 2,692 | 3,471 |
+| RTX 4000 Ada | LM Studio | 4.656 | 2.351 | 20/32 | 2,936 | 5,978 |
+
+### How to reproduce the installed-server runs
+
+Use the same GGUF, scheduler settings, prompt format, warmups and
+[benchmark commands](#repeat-the-comparison) as above. For this follow-up
+use **one model load per GPU and server for the entire sequence**, then
+unload and repeat. Set parallelism to eight. Run the following
+in order, with two timed passes for every client count.
+
+1. Run the 1,024-token exact repeats at eight clients and then four.
+2. Run the herbs loop for 40, 256 and 1,024 tokens with 1, 4 and 8 clients.
+   Omit `--require-no-reuse`. The input identifier changes between passes,
+   but parts of the text recur between lengths.
+3. Run the 16 mixed requests per pass at eight clients.
+
+Use `MODE=live` for InferFlux and standalone llama-server. Execute **both**
+the herbs loop and the mixed command in this sequence. The original script
+block above runs only one of those branches. For the two additional servers,
+omit the cache assertions and keep their existing cache behavior.
+
+- **Ollama 0.40.26** used its bundled llama.cpp runner in WSL2. Use the
+  [Ollama setup](LOCAL_SERVING.md#ollama) and `--engine ollama` for raw
+  `/api/generate` requests. The model blob matched the GGUF hash. All
+  four logs confirmed full offload, eight 2,048-token slots, FP16 KV, Flash
+  Attention and 512-token batches and microbatches.
+- **LM Studio 0.4.6** used the installed Windows CUDA 12 llama.cpp runtime
+  2.14.0. Load the verified local file using
+  `lms load <model-key> --gpu max --context-length 16384 --parallel 8`.
+  Set `MODEL` to the loaded identifier. Run the same Python client on
+  Windows with `--engine llama --format qwen25-text` for the raw
+  `/v1/completions` route. This flag selects the request format.
+  The application stayed open between model loads. LM Studio used a
+  single 16,384-token pool shared across eight slots. Our initial
+  2,048-token shared pool ran out of space during warmup. We excluded
+  that attempt. The other servers allocated 2,048 tokens per slot.
+  We verified all 37 layers on the RTX, a 576 MiB FP16 KV buffer, Flash
+  Attention and 512-token batches and microbatches in both measured loads.
+
+We sampled dedicated adapter memory above the pre-load baseline on the
+same workstation. Median sample spacing was about 62 ms in WSL2 and
+146–157 ms on Windows. The slower sampling can miss brief peaks.
+For WSL2, host memory is the Linux process tree's RSS.
+For LM Studio we identified the Windows application tree after loading,
+including the UI, then sampled the sum of those processes’ working sets
+during each pass. Both measures can count shared pages more than once.
+Direct comparisons across operating systems are unreliable.

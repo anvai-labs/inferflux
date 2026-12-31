@@ -2,6 +2,8 @@
 
 For a direct comparison with the repository's llama.cpp v1.3.0 pin,
 see [Qwen2.5 3B on the R9700 and RTX 4000 Ada](QWEN25_GPU_COMPARISON.md).
+For current [Ollama and LM Studio measurements](QWEN25_GPU_COMPARISON.md#ollama-and-lm-studio),
+use the comparison with shared prompts and two loads per configuration.
 The earlier measurements below include other models and server versions.
 
 On December 31, 2026, we ran short, non-streaming requests against
@@ -726,7 +728,8 @@ and page-budget controls are excluded from the 5,056 requests.
   reproduced this behavior. Long-running resource stability was not established.
   No statistical significance or general model-quality claim follows.
   The [September results](benchmarks.md) used different workloads.
-  LM Studio, vLLM and SGLang were not rerun in this comparison.
+  This earlier comparison excluded LM Studio, vLLM and SGLang. The
+  [follow-up](QWEN25_GPU_COMPARISON.md#ollama-and-lm-studio) includes LM Studio on Windows.
 
 ## Separate scheduler experiment
 

@@ -14,6 +14,22 @@ Standalone llama-server was faster on short prompts and exact repeats
 with live reuse. These results cover two starts per configuration on
 one WSL2 workstation. They do not establish a general speed advantage.
 
+## Ollama and LM Studio with reuse enabled
+
+In the [separate Qwen2.5 3B comparison](QWEN25_GPU_COMPARISON.md#ollama-and-lm-studio)
+at eight clients, InferFlux delivered 28.6% higher throughput than
+Ollama 0.40.26 on the R9700 and 28.1% higher on the RTX 4000 Ada.
+This applies to changing 1,024-token prompts with 32 generated tokens.
+On the RTX, LM Studio 0.4.6 delivered 40.03 output tokens/s with
+a p95 of 18.227 seconds versus 176.75 tokens/s and
+1.510 seconds for InferFlux.
+
+The apps used different cache policies. LM Studio used Windows and a
+shared context while the other servers ran in WSL2 with independent
+slots. LM Studio logged multi-second prompt-cache updates. Use these
+numbers to describe the tested workstation. The comparison cannot
+attribute the differences to one component.
+
 ## Historical comparison with Ollama and llama-server
 
 The [December 2026 comparison](LOCAL_SERVING.md) measured short Qwen4
@@ -215,7 +231,7 @@ wall-clock second and full-response latency at the same concurrency.
 | Question | Answer |
 |---|---|
 | What can we claim? | Cite the [matched Qwen2.5 results](QWEN25_GPU_COMPARISON.md) with model, provider, GPU, client count, workload and cache settings. Include latency and memory alongside throughput. |
-| What remains historical? | Keep the [December Ollama measurements](LOCAL_SERVING.md) and September results with their original configurations. The InferFlux llama.cpp provider and standalone llama-server are separate baselines. |
+| What remains historical? | Keep the [earlier multi-model Ollama measurements](LOCAL_SERVING.md) and September results with their original configurations. The InferFlux llama.cpp provider and standalone llama-server are separate baselines. |
 
 ## 6) References
 

@@ -44,6 +44,12 @@ for memory, standalone llama-server comparisons and reproduction steps.
 The [scheduler diagram](Architecture.md#prompt-state-under-slot-pressure)
 shows how InferFlux reuses completed slots.
 
+[Compare InferFlux, llama-server, Ollama and LM Studio](QWEN25_GPU_COMPARISON.md#ollama-and-lm-studio)
+with reuse enabled. On changing 1,024-token prompts at eight clients,
+InferFlux averaged 164.48 tokens/s on AMD and 176.75 on NVIDIA.
+Ollama averaged 127.91 and 137.99, respectively. LM Studio ran on
+Windows with CUDA and logged slow prompt-cache updates. Cache policies differ.
+
 [Earlier multi-model comparisons](LOCAL_SERVING.md) include Ollama and
 native CUDA. See the [cache study](CACHE_BENCHMARK.md) for hybrid Qwen4
 checkpoints and the [archive](benchmarks.md) for earlier releases.
