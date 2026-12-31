@@ -478,6 +478,45 @@ export HSA_OVERRIDE_GFX_VERSION=12.0.0
 
 ## Troubleshooting
 
+### HIP stream shutdown warning
+
+On a Radeon AI PRO R9700 with ROCm 7.2 under WSL2, some processes
+printed the following message at shutdown and exited with status zero.
+
+```text
+Warning: Resource leak detected by SharedSignalPool, 2 Signals leaked.
+```
+
+To check whether this requires inference, build the optional diagnostic
+in a ROCm-enabled build tree. It links directly to HIP and does not load
+InferFlux, llama.cpp or model weights. Each invocation runs in a fresh
+process on HIP device 0.
+
+```sh
+cmake --build build-rocm --target inferflux_hip_teardown_probe
+for mode in enumerate memory stream work repeat; do
+  for run in 1 2 3; do
+    echo "$mode $run"
+    ./build-rocm/inferflux_hip_teardown_probe "$mode" || exit 1
+  done
+done
+```
+
+| Mode | HIP operations after enumeration | Signals reported per process, three runs |
+|---|---|---|
+| `enumerate` | None | 0 / 0 / 0 |
+| `memory` | Allocate and free 4 KiB | 0 / 0 / 0 |
+| `stream` | Create and destroy one stream | 2 / 2 / 2 |
+| `work` | Create a stream, allocate and fill 4 KiB, synchronize and release both resources | 2 / 2 / 2 |
+| `repeat` | Repeat the work cycle 100 times | 2 / 2 / 2 |
+
+All 15 processes exited successfully. Each non-enumeration mode also
+synchronized the device before exit. Stream creation and destruction
+alone reproduced the warning on this host. The count stayed at two
+after 100 cycles. This isolates a reproduction outside InferFlux. It
+does not identify the faulty component or establish long-running memory
+stability. Keep the warning visible when comparing driver or runtime versions.
+
 ### `rocminfo` shows "ROCk module is NOT loaded"
 
 This warning appears because the `amdgpu` kernel module isn't loaded in WSL2.

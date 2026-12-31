@@ -1,16 +1,27 @@
 # InferFlux Benchmarks and Performance Analysis
 
 **Status:** Current
-**Snapshot date:** September 13, 2026 (adds the AMD R9700 ROCm sweep; CUDA
+**Historical snapshot date:** September 13, 2026 (adds the AMD R9700 ROCm sweep; CUDA
 tables below remain the Sep 4-8 2026 RTX 4000 Ada measurements)
 **Primary hardware:** NVIDIA RTX 4000 Ada (20 GB), AMD Radeon AI PRO R9700
 (32 GB)
+
+## Local GGUF serving on the R9700 and RTX 4000 Ada
+
+See [the local serving comparison](LOCAL_SERVING.md) for the December 2026
+tests of InferFlux, Ollama and standalone llama-server, including the
+exact workload, model files, parallel settings and limitations. The older
+CUDA ratios below apply only to the configurations measured in September.
+For the updated InferFlux build, see the [four- and eight-client verification](LOCAL_SERVING.md#timed-verification-after-the-token-fixes)
+with strict output-length checks and memory sampling. The separate
+[RTX format comparison](LOCAL_SERVING.md#native-bf16-safetensors-on-the-rtx-4000-ada)
+measures native BF16 safetensors alongside both Q4_K_M GGUF providers.
 
 ## ROCm — AMD R9700 (Sep 13 2026)
 
 InferFlux `rocm` backend (llama.cpp HIP wrapped by the InferFlux scheduler)
 vs a stock llama.cpp server built from the same pinned source. Qwen2.5-3B
-Q4_K_M plus four production-class models, 48×256-token greedy battery, 16
+Q4_K_M plus four other models, 48×256-token greedy battery, 16
 concurrent. Full table, config, and reading:
 [Competitive Positioning §R](COMPETITIVE_POSITIONING.md).
 
@@ -73,7 +84,7 @@ Ollama¹               123.2      125.3      124.7      122.0       123.8   122.
 ```
 
 ¹ Remote host (`192.168.1.20:11434`), model `qwen2.5:3b` (Q4_K_M) — same
-quantization as the local GGUF, so the comparison is apples-to-apples.
+quantization label as the local GGUF. The host differed and weight identity was not verified.
 
 **Semantic similarity** (embedding cosine, all backend pairs, all concurrency
 levels, both runs): 0.893–0.945, consistently in the HIGH band — no backend
@@ -111,20 +122,13 @@ SGLang                 48.3       91.4      181.2      364.6       659.8   17671
 LM Studio¹            103.1       61.7       69.4       68.1        69.5    3033 MB
 ```
 
-¹ Remote host (`192.168.1.20:1234`), auto-discovered model. Degrades under
-concurrency the same way every LM Studio snapshot in this doc's history has
-(single-threaded JS event loop serializing dispatch); c=1 is its best
-showing.
+¹ LM Studio used a remote host with an auto-discovered model. Its highest
+measured throughput in the table occurred at one client. This comparison
+cannot isolate dispatch overhead.
 
-**vLLM and SGLang still dramatically outperform `inferflux_cuda` on
-full-precision safetensors at concurrency** — the fixes were about output
-correctness, not closing this gap. At c=16: vLLM 753.4 tok/s (2.70x
-`inferflux_cuda`), SGLang 659.8 tok/s (2.37x), both scaling near-linearly
-from c=1 (vLLM 15.3x, SGLang 13.7x vs `inferflux_cuda`'s 6.6x). Expected:
-both are purpose-built serving engines with mature continuous batching and
-paged/radix attention for exactly this workload, while `inferflux_cuda`'s
-safetensors path is a much newer, less-optimized code path than its GGUF
-path.
+The September 5 safetensors run measured 753.4 tok/s for vLLM and
+659.8 tok/s for SGLang at 16 clients, or 2.70× and 2.37× the corresponding
+InferFlux result on that path.
 
 ### Nsight Systems profile: why `inferflux_cuda` trails vLLM/SGLang on safetensors (Sep 6 2026)
 
@@ -311,31 +315,23 @@ bug; both are environment-specific and are now baked into
 | Claim | Data |
 |---|---|
 | `inferflux_cuda` **~1.56x faster than llama_cpp_cuda** at c=16 | 356.3 vs 228.1 tok/s avg; reproduced both runs (1.50x, 1.62x) |
-| `inferflux_cuda` **~2.88x faster than Ollama** at c=16 | 356.3 vs 123.8 tok/s avg |
+| September CUDA vs remote Ollama at c=16 | 356.3 vs 123.8 tok/s avg across different hosts |
 | **Best scaling efficiency at c=16** | inferflux ~3.33x (c=1→c=16) vs llama_cpp_cuda ~1.86x vs Ollama ~1.00x (flat) |
 | **High semantic parity across all backends** | 0.893–0.945 cosine similarity, all pairs, all concurrency levels, both runs |
 | `llama_cpp_cuda` fastest at c=1–4 | e.g. 215.2 vs 163.6 tok/s avg at c=4 (1.31x); reproduced both runs |
 | c=8 is roughly at parity | 272.9 vs 249.9 tok/s avg, but the two runs individually disagree on direction (1.40x llama, then 1.18x inferflux) — not a settled claim either way |
 
-## Why InferFlux Scales Better
+## Interpreting the September scaling curves
 
-### InferFlux (C++17, direct CUDA)
-- **Unified batching**: one `ExecuteUnifiedBatch()` GPU kernel launch serves all concurrent sequences
-- **Zero language boundary**: C++ HTTP server → C++ scheduler → CUDA kernels, no CGo/JS overhead
-- **Shared GPU context**: model weights loaded once, all requests share the same GPU memory
-- **Batch-aware scheduler**: `IBatchSelectionPolicy` groups requests for maximum GPU utilization
+InferFlux can group several sequences in a single backend call. A backend
+call can launch many GPU kernels. The September Ollama results were nearly
+flat at about 125 output tokens/s. The LM Studio results fell as concurrency
+increased. Throughput alone cannot identify the cause. The runs did not
+isolate language boundaries, garbage collection, batching or worker limits.
 
-### Ollama (Go + CGo → llama.cpp)
-- Go HTTP server dispatches to llama.cpp via CGo bindings
-- CGo call overhead (~1-5μs) compounds at high concurrency
-- Go's garbage collector pauses can stall the HTTP accept loop
-- Sequential per-request dispatch — no cross-request batching on GPU
-- Result: throughput plateaus at ~125 tok/s regardless of concurrency
-
-### LM Studio (Electron + Node.js → llama.cpp server)
-- Node.js event loop serializes request dispatch (single-threaded JS)
-- Throughput **degrades** under load once concurrency rises past c=1
-- Result: c=1 is its best showing in both the Apr 2026 and Sep 2026 snapshots
+Ollama [supports parallel requests](https://docs.ollama.com/faq). Check the
+configured parallelism, effective context, placement and the runner logs
+before comparing a new installation with these historical numbers.
 
 ## Quality Fixes (Apr 2026, still in effect)
 

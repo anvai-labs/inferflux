@@ -72,11 +72,9 @@ mindmap
       All model formats
 ```
 
-> **Competitive landscape:** Ollama and LM Studio both use llama.cpp
-> (confirmed by identical GPU memory ±12 MB and 0.90-0.96 cosine similarity).
-> InferFlux's `inferflux_cuda` uses independent CUDA kernels (MMVQ,
-> FlashAttention-2, fused ops) producing correct but differently-phrased
-> output (~0.26 cosine) due to floating-point kernel divergence.
+> Compare runtime behavior using [matched local serving measurements](LOCAL_SERVING.md).
+> Similar memory use or output text cannot establish which inference engine
+> ran. Check each server's placement and startup records.
 
 > **Memory architecture:** `inferflux_cuda` uses +1.5 GB vs `llama_cpp_cuda`
 > for the same model due to pre-allocated scratch buffers (attention/FFN
@@ -127,7 +125,8 @@ public:
          int logprob_top_n = 0,
          std::vector<TokenLogprob> *out_logprobs = nullptr,
          int first_token = -1,
-         const std::vector<std::string> &stop_seqs = {}) override;
+         const std::vector<std::string> &stop_seqs = {},
+         int *out_generated_tokens = nullptr) override;
 
   // --- Sequence lifecycle ---
   void FreeSequence(int sequence_id) override;
@@ -216,6 +215,26 @@ list(APPEND INFERFLUX_CORE_SOURCES
     runtime/backends/tensorrt/tensorrt_backend.cpp
 )
 ```
+
+### Counting tokens in direct generation
+
+Both `Generate` and `Decode` accept a final optional
+`int *out_generated_tokens`. External backend implementations must
+update their override signatures and rebuild. Callers that only need
+the text can omit the argument.
+
+When the pointer is supplied, report the number of tokens consumed
+from this call's generation budget. Include a pre-sampled decode seed
+when consumed, exclude EOS, and count generated tokens before trimming
+a stop string. Preserve the count on early returns, including a stream
+callback that stops decoding. A backend without an exact count can
+leave the caller's initial value of `-1` untouched.
+
+The pointer is valid only during this call. Keep the count local to
+the request. Backend-wide timing snapshots, stream chunk counts and
+re-encoded text can each differ from the generated token count.
+The executor uses this count for usage, fairness and budget exhaustion.
+See the [TinyLlama regression check](LOCAL_SERVING.md#direct-generation-token-counts).
 
 ### What You Get for Free
 

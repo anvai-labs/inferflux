@@ -44,7 +44,9 @@ graph TD
 | Runtime architecture | [Architecture](Architecture.md) |
 | API surface | [API_SURFACE](API_SURFACE.md) |
 | Configuration | [CONFIG_REFERENCE](CONFIG_REFERENCE.md) |
-| Benchmark results and current CUDA reading | [benchmarks](benchmarks.md) |
+| Local GGUF and BF16 serving on AMD and NVIDIA | [InferFlux, Ollama and llama-server](LOCAL_SERVING.md) |
+| Desktop client in C | [Desktop integration](DESKTOP_INTEGRATION.md) |
+| Historical ROCm and CUDA benchmarks | [benchmarks](benchmarks.md) |
 | Multi-backend harness reference | [benchmarks](benchmarks.md) (harness appendix) |
 | Monitoring and tuning | [MONITORING](MONITORING.md) |
 | Archived throughput investigations | [ARCHIVE_INDEX](ARCHIVE_INDEX.md) |

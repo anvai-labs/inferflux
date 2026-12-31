@@ -211,10 +211,27 @@ runtime:
 
 | Model format | Recommended backend | Notes |
 |---|---|---|
-| `gguf` | `llama_cpp_cuda` or `cpu` | strongest compatibility path |
-| `safetensors` | `inferflux_cuda` | inferflux provider path |
+| `gguf` | `llama_cpp_cuda` or `cpu` | `inferflux_cuda` also has a native GGUF loader for supported models |
+| `safetensors` | `inferflux_cuda` | point to the model directory with the checkpoint, configuration and tokenizer |
 | `hf` | `cuda` or `cpu` | resolved to local model format |
 | `auto` | `cuda`/`cpu` | format inferred from path |
+
+### Verify native CUDA precision
+
+`backend: inferflux_cuda` selects the execution engine. For a native
+BF16 run, select `format: safetensors` and point `path` at a directory
+with BF16 tensors and `torch_dtype: bfloat16` in `config.json`. A
+`.gguf` file instead selects the native GGUF loader. Setting
+`runtime.cuda.kv_cache_dtype` controls the key/value cache only.
+
+Use `inferctl models --id "$MODEL" --json` to check `backend`, `format`,
+`effective_load_path` and `backend_exposure.fallback`. Check the server
+log for the loader, weight upload and `Inference dtype` line. For the
+BF16 path on a supported GPU, look for `uploading weights as BF16` and
+`Inference dtype: bf16`. Verify `kv_dtype` separately. The safetensors
+container alone does not establish the stored precision. See the
+[RTX 4000 Ada results](LOCAL_SERVING.md#native-bf16-safetensors-on-the-rtx-4000-ada)
+for the measured throughput and memory cost of each path.
 
 ## 6) Backend Exposure Policy Contract
 
@@ -252,9 +269,14 @@ For `backend: cuda` requests, runtime fallback order is:
 |---|---|---|
 | `runtime.scheduler.max_batch_size` | 4-16 | raise for throughput if latency budget allows |
 | `runtime.scheduler.max_batch_tokens` | 8192 | cap per-batch token memory pressure |
-| `runtime.scheduler.min_batch_size` | 1 | keep low for responsiveness; **raise to ≈ `max_batch_size` for GPU concurrent serving** — phased calls run to completion, so a below-wave selection runs solo for a whole generation while later arrivals wait |
+| `runtime.scheduler.min_batch_size` | 1 | keep low for responsiveness or raise toward `max_batch_size` to group concurrent GPU requests |
 | `runtime.scheduler.batch_accumulation_ms` | 0-5 | small wait to form better batches; **GPU concurrent serving: 50-100 ms** so a gathering wave can arrive (measured on the R9700: `min_batch_size=16, batch_accumulation_ms=100` took the 48×256 c=16 battery from 741 to 1067 tok/s, +44%, vs 992 for stock llama-server on the same hardware; cost is up to the window in first-token latency for a lone request — measured TTFT ~170 ms). Single-stream latency-sensitive deployments keep the low defaults |
 | `runtime.scheduler.policy` | `priority_age` | queue ranking policy (`priority_age`, `lpm_priority`, `throughput_balanced`) |
+| `runtime.scheduler.decode_refill` | `false` | allow queued text prompts to use vacant rows between local decode steps |
+| `runtime.scheduler.batch_refill_prefill` | `false` | evaluate consecutive replacement prompts together on a synchronous local backend when their complete suffixes fit |
+| `runtime.scheduler.interleave_refill_prefill` | `false` | include replacement prompt chunks in synchronous local decode calls when refill is enabled |
+| `runtime.scheduler.max_decode_refill_requests` | `0` | maximum number of later prompt admissions while an individual request is decoding. Zero allows unlimited admissions when refill is enabled |
+| `runtime.scheduler.min_decode_steps_per_refill` | `0` | positive values require this many decode steps before each single replacement. Zero permits multiple replacements at any eligible step |
 | `runtime.scheduler.decode_burst_tokens` | `0` | decode burst cap per executor pass (`0` disables burst slicing); applies only to KV-resumable phased decode — requests on the legacy full-`Generate()` path (logprobs/structured output) always run their whole decode budget in one pass |
 | `runtime.scheduler.decode_pool_size` | `1` | dedicated decode lane count (0 = inline on worker loop, 1+ = decode threads; 1 is default/arch recommendation) |
 | `runtime.scheduler.chunked_prefill_tokens` | `512` | max tokens submitted per prefill chunk in mixed execution |
@@ -262,6 +284,94 @@ For `backend: cuda` requests, runtime fallback order is:
 | `runtime.scheduler.session_handles.enabled` | `false` | optional `session_id -> sequence slot` mapping layer |
 | `runtime.scheduler.session_handles.ttl_ms` | `300000` | TTL for idle session mappings |
 | `runtime.scheduler.session_handles.max_sessions` | `1024` | upper bound on concurrently tracked sessions |
+
+The scheduler caps the preferred batch size at the effective maximum after
+applying backend sequence limits. In the prefill queue the oldest waiting
+request sets the accumulation deadline. Time spent behind an executing batch
+counts toward that window. Once the queue reaches half the target, the
+worker allows up to 5 ms for replacements, capped by the configured window.
+A full batch or a local resumed decode skips the extra wait.
+
+Set `INFERFLUX_SCHED_DECODE_REFILL=true` to try refill without changing
+YAML. The environment variable takes precedence. Set it to `false` and
+restart to return to dispatch-only admission. Refill applies to a single
+local backend with no split handoff, session handles, distributed ranks,
+decode bursts, preemption or fairness timeslices. A higher-ranked request
+that needs separate execution or exceeds the available token budget waits
+for normal dispatch and blocks lower-ranked replacements.
+
+To limit interruptions, set `runtime.scheduler.decode_refill` to `true` and
+`runtime.scheduler.max_decode_refill_requests` to `1`. The corresponding
+environment override is `INFERFLUX_SCHED_MAX_DECODE_REFILL_REQUESTS`.
+The limit counts prompts across all vacant slots and decode steps. With
+three slots free and a limit of one, only one replacement can enter while
+the original request is still decoding. Each replacement starts with a
+fresh allowance. Queued requests remain eligible for normal dispatch.
+The limit bounds the number of admissions. Prompt lengths still affect
+the time spent waiting.
+
+To space interruptions across a longer generation, try
+`INFERFLUX_SCHED_MIN_DECODE_STEPS_PER_REFILL=2` with refill enabled.
+The group completes two decode steps before the first replacement and
+two more before each later replacement. Only one prompt enters at a time,
+even with multiple vacant rows. A missed opportunity stays available
+until the scheduler selects a prompt. Idle steps cannot accumulate a
+burst of replacements. The per-request limit above still applies.
+Larger intervals can increase queue time for short replies. Set the
+interval to zero to disable pacing.
+
+To batch standalone replacement prompts, enable `decode_refill` and
+`batch_refill_prefill` or use `INFERFLUX_SCHED_BATCH_REFILL_PREFILL=true`
+with refill enabled. Leave `interleave_refill_prefill` off. Interleaving
+takes precedence if both are set. The scheduler never waits to form a
+group. It packs consecutive suffixes up to the smaller of the backend
+token capacity and `chunked_prefill_tokens`. A single oversized prompt
+keeps its normal chunked path. A positive `min_decode_steps_per_refill`
+or an admission limit of one prevents multi-prompt groups.
+
+Use these counters to check whether the workload actually benefits from
+grouping. Compare their deltas over the same interval.
+
+| Counter | Meaning |
+| --- | --- |
+| `inferflux_scheduler_refill_prefill_batches_total` | Backend calls with two or more standalone replacement prompts |
+| `inferflux_scheduler_refill_prefill_rows_total` | Prompt rows in these calls |
+| `inferflux_scheduler_refill_prefill_retries_total` | Rows replayed individually following a failed or incomplete call |
+
+Set `batch_refill_prefill=false` to revert to one prompt at a time.
+Measure output quality, throughput and tail latency on your model before
+enabling it. Grouping changes batch shapes and can affect token selection.
+
+For experimental synchronous interleaving, enable both `decode_refill`
+and `interleave_refill_prefill`. The latter has an environment override
+`INFERFLUX_SCHED_INTERLEAVE_REFILL_PREFILL`. Initial prompt evaluation
+keeps its existing path. For replacements the executor reserves one token
+per live decode, then divides the mixed step budget across waiting prompt
+chunks. For example, with a 512-token backend, `chunked_prefill_tokens=512`
+and `mixed_prefill_budget_ratio=0.25`, three live decodes leave 125 tokens
+for prompt work. Each prompt gets at least one token, subject to the hard
+backend capacity.
+
+Check `inferflux_scheduler_decode_step_loops_total{mode="mixed_refill"}`
+for synchronous calls containing both phases. Compare output quality as
+well as latency before deployment. Different batch shapes can change
+generated answers. Set `interleave_refill_prefill=false` to restore
+standalone prompt evaluation on synchronous backends.
+
+Inspect `inferflux_scheduler_decode_assembly_selected_total` with
+`mode="local_refill"` for the number of admission events by size bucket.
+Compare client p95 and throughput with the same inputs before enabling
+refill in production. Synchronous prompt evaluation can delay active
+generations. Clients waiting for a whole wave cannot supply replacements.
+
+Use `inferflux_scheduler_phased_time_us_total` to compare cumulative wall
+time across completed unified phased groups. The `backend` phase covers
+backend calls including mixed prompt work. The `admission` phase covers
+refill checks and any standalone replacement prefill. The `other` phase
+includes batch assembly, token callbacks and delivery. The three phases
+exclude initial standalone prompt evaluation and queue waits. Standalone
+refill prefill also contributes to `inferflux_prefill_duration_ms`, so
+adding that histogram's sum to admission time would count work twice.
 
 Session handle contract:
 - API behavior remains stateless by default.
@@ -297,8 +407,49 @@ Scheduler mixed-step env overrides:
 
 | Key | Default pattern | Tuning intent |
 |---|---|---|
-| `runtime.paged_kv.cpu_pages` | 256-4096 | increase for longer contexts / reuse |
+| `runtime.paged_kv.cpu_pages` | 32 if omitted, capped at the configured maximum | initial host pages, fixed if explicitly set without a maximum |
+| `runtime.paged_kv.max_cpu_pages` | 1,024 when neither key is set | ceiling for on-demand growth |
 | `runtime.paged_kv.eviction` | `lru` | eviction strategy (`lru` or `clock`) |
+
+To start small and allow bursts of longer prompts, set both values.
+
+```yaml
+runtime:
+  paged_kv:
+    cpu_pages: 32
+    max_cpu_pages: 1024
+```
+
+- With neither key set, the server uses the values above. If only the
+  maximum is set, it starts at the smaller of 32 and that maximum.
+- Existing explicit `cpu_pages` budgets stay fixed unless you set a
+  higher maximum. This includes the 4,096 pages in `config/server.yaml`.
+  Use equal values for a fixed pool. Set a positive maximum at least as
+  large as the initial count. The server rejects inconsistent limits.
+- `INFERFLUX_KV_CPU_PAGES` and `INFERFLUX_KV_MAX_CPU_PAGES` override
+  the respective YAML settings. Restart the server to change the limits.
+- Inspect `memory.paged_kv` with `inferctl admin cache --status`.
+  `total_blocks` is the current logical capacity, `max_blocks` is its
+  ceiling and `used_blocks` includes pages held for prefix reuse.
+
+For a cold prompt the scheduler requests `ceil(prompt_tokens / 16) + 1`
+logical pages, counting the rendered prompt. Eight 256-token inputs need
+136 pages, and eight 1,024-token inputs need 520. Leave room for retained
+prefixes and other active requests. The eight-client tests reached
+585 pages with one incoming reservation before prefix retirement.
+The scheduler first uses free pages,
+then grows by the shortfall if the entire request fits under the ceiling.
+Under pressure it can swap blocks or send requests through individual
+generation.
+
+Each primary page holds 16 KiB of host data when allocated. At 1,024
+pages that is up to 16 MiB of primary data. Swap storage, bookkeeping
+and the rest of the process are additional. The server releases extra
+page buffers when their final reference goes away. Logical capacity
+remains at its high-water mark. The allocator may retain freed memory.
+This setting does not change GPU context, KV precision or sequence slots.
+See the [measured page counts](LOCAL_SERVING.md#automatic-page-growth)
+and [throughput with fixed and growing pools](LOCAL_SERVING.md#page-budget-controls-on-tinyllama).
 
 ### CUDA
 
@@ -313,10 +464,12 @@ Scheduler mixed-step env overrides:
 | `runtime.cuda.phase_overlap.enabled` | `true` for mixed workloads | prefill/decode overlap |
 | `runtime.cuda.phase_overlap.min_prefill_tokens` | `256` | overlap trigger threshold |
 
-InferFlux CUDA KV sizing defaults:
-- startup defaults are `max_batch=16` and `max_seq=4096` (before clamps/overrides).
-- `max_batch` is clamped to scheduler slot floor (`>=16`).
-- `max_seq` can auto-tune downward for memory-constrained GPUs unless explicitly overridden.
+Native CUDA starts with `max_batch=16` and `max_seq=1024` before tuning.
+The executor enforces a minimum of four slots and caps sequence length
+at the model's position limit when known. Check the startup KV allocation
+plan and `inferctl models --id "$MODEL" --json` for effective capacity.
+The [local serving measurements](LOCAL_SERVING.md) explicitly requested
+eight slots of 2,048 tokens for all GPU paths.
 
 ### HTTP Server
 
