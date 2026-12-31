@@ -117,6 +117,7 @@ add_library(inferflux_core STATIC
   runtime/prefix_cache/prefix_cache.cpp
   runtime/prefix_cache/prefix_cache.h
   runtime/prefix_cache/radix_prefix_cache.cpp
+  runtime/prefix_cache/prompt_checkpoint.cpp
   runtime/prefix_cache/radix_prefix_cache.h
   model/tokenizer/simple_tokenizer.cpp
   model/tokenizer/simple_tokenizer.h
@@ -771,6 +772,7 @@ add_executable(inferflux_tests
   tests/unit/test_http_closed_peer.cpp
   tests/unit/test_incremental_utf8.cpp
   tests/unit/test_scheduler.cpp
+  tests/unit/test_prompt_checkpoint.cpp
   tests/unit/test_batch_selection_policy.cpp
   tests/unit/test_session_handle_manager.cpp
   tests/unit/test_sequence_slot_manager.cpp

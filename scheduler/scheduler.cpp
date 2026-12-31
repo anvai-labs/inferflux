@@ -254,6 +254,10 @@ std::string SchedulerBatchPolicyToString(SchedulerBatchPolicy policy) {
   }
 }
 
+PrefixPolicyStatus Scheduler::PrefixCacheStatus() const {
+  return checkpoints_.Status();
+}
+
 bool Scheduler::PrefixReuseEnabled() const {
   return prefix_cache_ && cache_ && prefix_cache_->ReuseEnabled();
 }
@@ -468,7 +472,8 @@ PrefillResult PrefillFromOutput(const UnifiedBatchOutput &output, int tokens) {
 bool ExecutePhasedPrefillStep(LlamaCppBackend *backend,
                               const InferenceRequest &inference,
                               const PrefillStepState &state,
-                              PrefillResult *result, int chunk_token_cap) {
+                              PrefillResult *result, int chunk_token_cap,
+                              const std::function<void()> &save = {}) {
   const auto &prompt_tokens = inference.bpe_prompt_tokens;
   if (prompt_tokens.empty())
     return false;
@@ -480,6 +485,11 @@ bool ExecutePhasedPrefillStep(LlamaCppBackend *backend,
   while (chunk_start < static_cast<int>(prompt_tokens.size())) {
     int chunk_end = std::min(chunk_start + token_cap,
                              static_cast<int>(prompt_tokens.size()));
+    // Capture before the final token, never after sampling or decoding.
+    // Restoring this boundary lets the normal sampler consume fresh logits.
+    const int boundary = static_cast<int>(prompt_tokens.size()) - 1;
+    if (save && chunk_start < boundary)
+      chunk_end = std::min(chunk_end, boundary);
     std::vector<UnifiedBatchInput> inputs;
     inputs.push_back(
         MakePrefillInput(inference, state, chunk_start, chunk_end));
@@ -502,6 +512,8 @@ bool ExecutePhasedPrefillStep(LlamaCppBackend *backend,
     if (!outputs[0].ok) {
       return false;
     }
+    if (save && chunk_end == boundary)
+      save();
     final_output = std::move(outputs[0]);
     chunk_start = chunk_end;
   }
@@ -802,6 +814,9 @@ Scheduler::Scheduler(SimpleTokenizer &tokenizer,
       prefix_cache_(std::move(prefix_cache)),
       fairness_controller_(fairness_config), fairness_config_(fairness_config),
       disagg_config_(disagg_config), config_(NormalizeSchedulerConfig(config)),
+      checkpoints_(config_.prefix_checkpoint_mib,
+                   PrefixReuseEnabled() ? prefix_cache_->Capacity() : 0,
+                   config_.adaptive_prefix_retention),
       metrics_(config_.metrics ? config_.metrics : &GlobalMetrics()),
       model_selection_options_(model_selection_options) {
   batch_policy_ = CreateBatchSelectionPolicy(config_.batch_policy);
@@ -2135,6 +2150,7 @@ struct Scheduler::StandalonePrefill {
   int matched_tokens;
   int cached_seq_id;
   bool reused_session_state;
+  bool use_checkpoint{false};
 
   int end() const {
     return static_cast<int>(pending.inference.bpe_prompt_tokens.size());
@@ -2146,21 +2162,47 @@ void Scheduler::FinishStandalonePrefill(StandalonePrefill &row,
   auto &inf = row.pending.inference;
   const auto &backend = row.pending.resolved_backend;
   const int seq_id = row.state.sequence_id;
+  std::function<void()> save;
+  if (row.use_checkpoint) {
+    if (checkpoints_.Restore(backend, seq_id, inf)) {
+      row.state.n_past_start = row.end() - 1;
+      inf.cache_matched_tokens = row.state.n_past_start;
+    } else if (checkpoints_.ShouldRetain(inf, true)) {
+      save = [&] {
+        if (!inf.cancellation_flag || !inf.cancellation_flag->load())
+          checkpoints_.Save(backend, seq_id, inf);
+      };
+    }
+  }
   int offset = row.state.n_past_start;
-  if (!pr.ok && !ExecutePhasedPrefillStep(backend.get(), inf, row.state, &pr,
-                                          config_.chunked_prefill_tokens)) {
-    LogCacheDecision(inf, backend.get(), "partial_prefill_failed",
-                     row.matched_tokens, 0, row.cached_seq_id);
-    log::Warn("scheduler", "Phased prefill failed for request " +
-                               std::to_string(inf.id) + " (prompt_tokens=" +
-                               std::to_string(inf.bpe_prompt_tokens.size()) +
-                               "); falling back to full-prompt prefill");
-    if (offset > 0)
-      pr = backend->PrefillPartial(inf.prompt, seq_id, offset);
-    // Full prefill clears stale positions, including hybrid memory (#161).
+  if (!pr.ok) {
+    const bool accepted =
+        ExecutePhasedPrefillStep(backend.get(), inf, row.state, &pr,
+                                 config_.chunked_prefill_tokens, save);
+    if (row.use_checkpoint && offset > 0)
+      checkpoints_.FinishRestore(accepted);
+    if (row.use_checkpoint && !accepted) {
+      // A failed replay can leave partially advanced recurrent state.
+      backend->FreeSequence(seq_id);
+      row.state.n_past_start = offset = 0;
+      pr = {};
+      ExecutePhasedPrefillStep(backend.get(), inf, row.state, &pr,
+                               config_.chunked_prefill_tokens);
+    }
     if (!pr.ok) {
-      pr = backend->Prefill(inf.prompt, seq_id);
-      offset = 0;
+      LogCacheDecision(inf, backend.get(), "partial_prefill_failed",
+                       row.matched_tokens, 0, row.cached_seq_id);
+      log::Warn("scheduler", "Phased prefill failed for request " +
+                                 std::to_string(inf.id) + " (prompt_tokens=" +
+                                 std::to_string(inf.bpe_prompt_tokens.size()) +
+                                 "); falling back to full-prompt prefill");
+      if (offset > 0)
+        pr = backend->PrefillPartial(inf.prompt, seq_id, offset);
+      // Full prefill clears stale positions, including hybrid memory (#161).
+      if (!pr.ok) {
+        pr = backend->Prefill(inf.prompt, seq_id);
+        offset = 0;
+      }
     }
   }
   if (!pr.ok) {
@@ -2405,7 +2447,20 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
         } else if (!RequestUsesSessionHandle(inf)) {
           inf.session_lease_acquired = false;
         }
-        if (!reused_session_state && prefix_cache_) {
+        const bool manage_retention =
+            PrefixReuseEnabled() && !RequestUsesSessionHandle(inf) &&
+            (config_.adaptive_prefix_retention || checkpoints_.Enabled()) &&
+            !pending->resolved_backend->SupportsAsyncUnifiedBatch() &&
+            !BackendUsesSplitDecodeWorkers(pending->resolved_backend);
+        // Hybrid state cannot be donated after decode and then trimmed.
+        // Host snapshots bypass radix slots and own no scheduler pages.
+        const bool bypass_radix =
+            manage_retention &&
+            pending->resolved_backend->RequiresPromptCheckpoint();
+        const bool use_checkpoint =
+            bypass_radix && checkpoints_.Enabled() &&
+            inf.bpe_prompt_tokens.size() >= kMinPrefixTokens;
+        if (!reused_session_state && prefix_cache_ && !bypass_radix) {
           RadixLookupResult lookup;
           prefix_hit = prefix_cache_->Lookup(
               inf.bpe_prompt_tokens, pending->resolved_backend.get(), &lookup);
@@ -2588,6 +2643,19 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
                                    new_blocks.end());
           }
 
+          if (bypass_radix) {
+            pending->allow_prefix_donation = false;
+          } else if (manage_retention && config_.adaptive_prefix_retention &&
+                     inf.bpe_prompt_tokens.size() >= kMinPrefixTokens) {
+            const auto capacity = pending->resolved_backend->SequenceCapacity();
+            const bool pressure =
+                evicted_sequences > 0 ||
+                (capacity > 0 && active + selection.pending.size() >=
+                                     static_cast<std::size_t>(capacity));
+            pending->allow_prefix_donation =
+                prefix_hit || checkpoints_.ShouldRetain(inf, pressure);
+          }
+
           // A synchronous backend can mix prefill and decode in one call.
           // Only defer new local rows. Initial prompts retain the normal
           // recovery path and split workers keep ownership of their own KV.
@@ -2597,6 +2665,7 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
               active > 0 && config_.interleave_refill_prefill && !async_batch &&
               !BackendUsesSplitDecodeWorkers(pending->resolved_backend);
           const bool can_defer_to_unified_prefill =
+              !use_checkpoint &&
               (mix_refill || (!use_decode_workers_ && async_batch)) &&
               !inf.response_format.has_format && !inf.has_images &&
               !inf.bpe_prompt_tokens.empty();
@@ -2645,8 +2714,9 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
                                   {seq_id, offset, seq_generation},
                                   matched_tokens,
                                   cached_seq_id,
-                                  reused_session_state};
-            if (batch_refill && !async_batch &&
+                                  reused_session_state,
+                                  use_checkpoint};
+            if (!use_checkpoint && batch_refill && !async_batch &&
                 !inf.bpe_prompt_tokens.empty() &&
                 !BackendUsesSplitDecodeWorkers(pending->resolved_backend)) {
               refill_prefills.push_back(row);
