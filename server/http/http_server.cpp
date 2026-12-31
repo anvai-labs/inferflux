@@ -26,6 +26,7 @@
 #include <ws2tcpip.h>
 #pragma comment(lib, "ws2_32.lib")
 #define SHUT_RDWR SD_BOTH
+#define SHUT_RD SD_RECEIVE
 inline int inferflux_close_socket(int fd) { return ::closesocket(fd); }
 #else
 #include <arpa/inet.h>
@@ -1476,6 +1477,31 @@ static int BindListener(const std::string &host, int port) {
   return fd;
 }
 
+// Serialize registration, shutdown and removal under the same lock. A
+// descriptor cannot be closed and recycled while Stop is waking it.
+class HttpServer::PendingRead {
+public:
+  PendingRead(HttpServer &server, int fd) : server_(server), fd_(fd) {
+    std::lock_guard<std::mutex> lock(server_.queue_mutex_);
+    if (!server_.stopping_reads_)
+      registered_ = server_.pending_reads_.insert(fd_).second;
+  }
+  ~PendingRead() {
+    if (registered_) {
+      std::lock_guard<std::mutex> lock(server_.queue_mutex_);
+      server_.pending_reads_.erase(fd_);
+    }
+  }
+  PendingRead(const PendingRead &) = delete;
+  PendingRead &operator=(const PendingRead &) = delete;
+  explicit operator bool() const { return registered_; }
+
+private:
+  HttpServer &server_;
+  int fd_;
+  bool registered_{false};
+};
+
 bool HttpServer::Start() {
   if (running_) {
     return true;
@@ -1526,6 +1552,7 @@ bool HttpServer::Start() {
   if (listener_count_ > 0) {
     server_fd_.store(listeners_[0].fd.load());
   }
+  stopping_reads_ = false;
   running_ = true;
   // Start worker threads.
   for (int i = 0; i < num_workers_; ++i) {
@@ -1539,10 +1566,15 @@ bool HttpServer::Start() {
 }
 
 void HttpServer::Stop() {
-  if (!running_) {
-    return;
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    if (stopping_reads_ || (!running_ && workers_.empty()))
+      return;
+    running_ = false;
+    stopping_reads_ = true;
+    for (const int fd : pending_reads_)
+      ::shutdown(fd, SHUT_RD);
   }
-  running_ = false;
   // Close every listening socket to unblock the accept() calls.
   for (int i = 0; i < listener_count_; ++i) {
     int fd = listeners_[i].fd.exchange(-1);
@@ -1552,12 +1584,6 @@ void HttpServer::Stop() {
     }
   }
   server_fd_.store(-1);
-#ifdef _WIN32
-  if (wsa_initialized_) {
-    WSACleanup();
-    wsa_initialized_ = false;
-  }
-#endif
   // Wake all worker threads.
   queue_cv_.notify_all();
   for (int i = 0; i < listener_count_; ++i) {
@@ -1578,6 +1604,12 @@ void HttpServer::Stop() {
     client_queue_.pop();
     CloseSession(session);
   }
+#ifdef _WIN32
+  if (wsa_initialized_) {
+    WSACleanup();
+    wsa_initialized_ = false;
+  }
+#endif
 }
 
 void HttpServer::WorkerLoop() {
@@ -1685,7 +1717,11 @@ void HttpServer::AcceptLoop(Listener &listener) {
         }
         SSL_set_fd(ssl, client_fd);
         ScopedSocketSignals socket_signals(client_fd);
-        if (!socket_signals.ready() || SSL_accept(ssl) != 1) {
+        const bool accepted = [&] {
+          PendingRead read(*this, client_fd);
+          return read && socket_signals.ready() && SSL_accept(ssl) == 1;
+        }();
+        if (!accepted) {
           // TLS handshake failures were silent historically; on the dedicated
           // HTTPS listener they are the operator's primary misconfiguration
           // signal (wrong CA, wrong SNI probe, plaintext probe), so log them.
@@ -1771,6 +1807,7 @@ void HttpServer::AcceptLoop(Listener &listener) {
 bool HttpServer::ResolveSubject(const std::string &headers,
                                 AuthContext *ctx) const {
   ctx->subject = "anonymous";
+  ctx->is_oidc = false;
   ctx->scopes.clear();
   bool require_auth =
       (auth_ && auth_->HasKeys()) || (oidc_ && oidc_->Enabled());
@@ -1799,6 +1836,7 @@ bool HttpServer::ResolveSubject(const std::string &headers,
     std::string sub;
     if (oidc_->Validate(token, &sub)) {
       ctx->subject = sub.empty() ? "oidc-user" : sub;
+      ctx->is_oidc = true;
       ctx->scopes.insert("generate");
       ctx->scopes.insert("read");
       return true;
@@ -2844,6 +2882,8 @@ void HttpServer::HandleClient(ClientSession &session) {
         paged_kv ? paged_kv->GetUsageSnapshot() : PagedKVCache::UsageSnapshot{};
     const auto prefix_memory =
         cache ? cache->MemorySnapshot() : RadixPrefixMemorySnapshot{};
+    const auto policy =
+        scheduler_ ? scheduler_->PrefixCacheStatus() : PrefixPolicyStatus{};
     double hit_rate = (cm.hits + cm.misses) > 0
                           ? static_cast<double>(cm.hits) /
                                 static_cast<double>(cm.hits + cm.misses)
@@ -2861,7 +2901,15 @@ void HttpServer::HandleClient(ClientSession &session) {
     }
     json payload{
         {"size", cache ? static_cast<int64_t>(cache->Size()) : 0},
-        {"capacity", cache ? static_cast<int64_t>(cache->Capacity()) : 0},
+        {"capacity", cache ? cache->Capacity() : 0},
+        {"prefix_policy",
+         {{"adaptive_prefix_retention", policy.adaptive_prefix_retention},
+          {"checkpoint_budget_bytes", policy.checkpoint_budget_bytes},
+          {"checkpoint_bytes", policy.checkpoint_bytes},
+          {"checkpoint_entries", policy.checkpoint_entries},
+          {"checkpoint_restores", policy.checkpoint_restores},
+          {"checkpoint_saves", policy.checkpoint_saves},
+          {"skipped_donations", policy.skipped_donations}}},
         {"hits", static_cast<int64_t>(cm.hits)},
         {"misses", static_cast<int64_t>(cm.misses)},
         {"hit_rate", hit_rate},
@@ -2900,6 +2948,7 @@ void HttpServer::HandleClient(ClientSession &session) {
             {"max_sequences", inferflux_cuda_kv_memory.max_sequences}}},
           {"paged_kv",
            {{"total_blocks", static_cast<int64_t>(paged_kv_usage.total_blocks)},
+            {"max_blocks", static_cast<int64_t>(paged_kv_usage.max_blocks)},
             {"used_blocks", static_cast<int64_t>(paged_kv_usage.used_blocks)},
             {"free_blocks", static_cast<int64_t>(paged_kv_usage.free_blocks)},
             {"page_size_bytes",
@@ -2927,29 +2976,34 @@ void HttpServer::HandleClient(ClientSession &session) {
                                      "Service Unavailable"));
       return;
     }
-    std::vector<int> tokens;
-    std::vector<int> block_table;
-    try {
-      auto j = json::parse(body);
-      if (j.contains("tokens") && j["tokens"].is_array()) {
-        tokens = j["tokens"].get<std::vector<int>>();
-      }
-      if (j.contains("block_table") && j["block_table"].is_array()) {
-        block_table = j["block_table"].get<std::vector<int>>();
-      }
-    } catch (const json::exception &ex) {
-      LogJsonParseFailure("admin.cache.warm.post", ex);
-    }
-    if (tokens.empty() || block_table.empty()) {
-      SendAll(session, BuildResponse(BuildErrorBody(
-                                         "tokens and block_table are required"),
+    const auto j = json::parse(body, nullptr, false);
+    const auto valid_ids = [](const json &ids) {
+      return ids.is_array() && !ids.empty() &&
+             std::all_of(ids.begin(), ids.end(), [](const json &id) {
+               return id.is_number_integer() && id >= 0 &&
+                      id.get<uint64_t>() <= std::numeric_limits<int>::max();
+             });
+    };
+    if (!j.contains("tokens") || !valid_ids(j["tokens"])) {
+      SendAll(session, BuildResponse(BuildErrorBody("invalid_cache_tokens"),
                                      400, "Bad Request"));
       return;
     }
-    // We use a dummy sequence_id and null backend for administrative warming.
-    cache->Insert(tokens, block_table, -1, nullptr);
+    // Older clients supplied page IDs. Accept the wire format without
+    // ever adopting caller-provided pages or creating a reusable KV donor.
+    if (j.contains("block_table") && !valid_ids(j["block_table"])) {
+      SendAll(session, BuildResponse(BuildErrorBody("invalid_block_table"), 400,
+                                     "Bad Request"));
+      return;
+    }
+    if (!cache->Insert(j["tokens"].get<std::vector<int>>(), {}, -1, nullptr)) {
+      SendAll(session, BuildResponse(BuildErrorBody("prefix_warm_declined"),
+                                     409, "Conflict"));
+      return;
+    }
     SendAll(session,
             BuildResponse(json({{"status", "ok"},
+                                {"metadata_only", true},
                                 {"size", static_cast<int64_t>(cache->Size())}})
                               .dump()));
     return;
@@ -3292,6 +3346,7 @@ void HttpServer::HandleClient(ClientSession &session) {
       req.max_tokens = parsed.max_tokens;
     }
     req.model = parsed.model;
+    req.cache_subject = auth_ctx.CacheSubject();
     req.session_id = parsed.session_id;
     if (req.session_id.empty()) {
       req.session_id = GetHeaderValue(headers, "x-inferflux-session-id");
@@ -3627,6 +3682,14 @@ void HttpServer::HandleClient(ClientSession &session) {
         total_completion_tokens += r.completion_tokens;
         all_results.push_back(std::move(r));
       }
+      if (std::any_of(all_results.begin(), all_results.end(),
+                      [](const auto &r) { return r.sequence_overloaded; })) {
+        if (metrics_)
+          metrics_->RecordError();
+        SendAll(session, BuildResponse(BuildErrorBody("sequence_overloaded"),
+                                       503, "Service Unavailable"));
+        return;
+      }
 
       // If best_of > n, rank by cumulative logprob and keep top n.
       if (n_generate > n_return) {
@@ -3914,6 +3977,20 @@ void HttpServer::HandleClient(ClientSession &session) {
     try {
       auto future = scheduler_->Generate(std::move(req));
       auto result = future.get();
+      if (result.sequence_overloaded) {
+        if (metrics_)
+          metrics_->RecordError();
+        const auto error = BuildErrorBody("sequence_overloaded");
+        if (parsed.stream) {
+          std::lock_guard<std::mutex> lock(*stream_mutex);
+          stream_active->store(false);
+          SendAll(session, "data: " + error + "\n\ndata: [DONE]\n\n");
+        } else {
+          SendAll(session, BuildResponse(error, 503, "Unavailable",
+                                         trace_response_header));
+        }
+        return;
+      }
       if (result.no_backend) {
         if (metrics_) {
           metrics_->RecordError();
@@ -4299,6 +4376,9 @@ bool HttpServer::SendAll(ClientSession &session, const std::string &payload) {
 
 ssize_t HttpServer::Receive(ClientSession &session, char *buffer,
                             std::size_t length) {
+  PendingRead read(*this, session.fd);
+  if (!read)
+    return -1;
   if (session.ssl) {
     ScopedSocketSignals socket_signals(session.fd);
     if (!socket_signals.ready()) {

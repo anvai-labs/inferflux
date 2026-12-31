@@ -8,7 +8,7 @@ namespace inferflux {
 
 // A decoded image ready for multimodal inference.
 // raw_bytes holds the original compressed image data (JPEG, PNG, etc.);
-// mtmd_helper_bitmap_init_from_buf decodes them internally via stb_image.
+// The optional libmtmd backend decodes these bytes before tokenization.
 struct DecodedImage {
   std::vector<uint8_t> raw_bytes; // Compressed image bytes (JPEG/PNG/etc.).
   std::string source_uri;         // Original URL or data URI.

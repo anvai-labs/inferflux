@@ -70,6 +70,7 @@ struct InferenceResult {
     int accepted_chunks{0};
     int reused_tokens{0};
   } speculative;
+  bool sequence_overloaded{false};
 };
 
 inline bool IsBackendEmptyResponse(std::string_view text) {
@@ -141,7 +142,9 @@ struct InferenceRequest {
   // Embedding work shares scheduler admission but never generation KV/session
   // state. Large input arrays yield between bounded backend calls.
   bool embedding_request{false};
-  std::shared_ptr<BackendInterface> embedding_backend;
+  // Pin the router selection across embedding slices and for standalone
+  // generation providers which do not implement llama.cpp sequence slots.
+  std::shared_ptr<BackendInterface> direct_backend;
   std::vector<std::string> embedding_inputs;
   std::size_t embedding_offset{0};
   std::size_t embedding_slice_size{32};
@@ -154,6 +157,8 @@ struct InferenceRequest {
   // Empty keeps default stateless OpenAI-compatible semantics.
   std::string session_id;
   std::string client_request_id; // Stable caller-provided trace/debug tag.
+  std::string
+      cache_subject; // Authenticated principal for retained prompt state.
   bool session_lease_acquired{false};
   std::string prompt;
   // Detected chat template family for this request's prompt — set once at
@@ -276,6 +281,12 @@ struct InferenceRequest {
   ResponseFormatState response_format{};
   ExecutionState execution{};
   FairnessState fairness{};
+
+  // Compare cumulative generation against the original request budget.
+  // Finishing an individual fairness slice does not exhaust that budget.
+  bool ReachedTokenLimit() const {
+    return max_tokens > 0 && fairness.total_completion_tokens >= max_tokens;
+  }
 };
 
 // RequestBatch groups requests that will execute together in a single

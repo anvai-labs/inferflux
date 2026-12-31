@@ -178,11 +178,14 @@ std::string MlxBackend::Generate(
         &on_chunk,
     const std::function<bool()> &should_stop, int logprob_top_n,
     std::vector<TokenLogprob> *out_logprobs,
-    const std::vector<std::string> &stop_seqs) {
+    const std::vector<std::string> &stop_seqs, int *out_generated_tokens) {
+  if (out_generated_tokens)
+    *out_generated_tokens = 0;
   // Not engine-ready: delegate to the llama.cpp base (GGUF path).
   if (!engine_ready_) {
     return LlamaCppBackend::Generate(prompt, max_tokens, on_chunk, should_stop,
-                                     logprob_top_n, out_logprobs, stop_seqs);
+                                     logprob_top_n, out_logprobs, stop_seqs,
+                                     out_generated_tokens);
   }
   if (!tokenizer_.Loaded()) {
     log::Error("mlx_backend", "Generate: tokenizer not loaded");
@@ -217,9 +220,10 @@ std::string MlxBackend::Generate(
     if (should_stop && should_stop())
       break;
 
-    std::string piece = tokenizer_.Decode({next_tok}, /*skip_special=*/true);
+    std::string piece = tokenizer_.DecodeGeneratedPiece(next_tok);
     output += piece;
 
+    ++decode_tokens;
     // Stop sequence check using shared utility.
     std::string emit_piece;
     bool stop_hit = ApplyStop(piece, output, stop_seqs, &emit_piece);
@@ -243,8 +247,9 @@ std::string MlxBackend::Generate(
     next_tok = upcoming_tok;
     if (next_tok < 0)
       break;
-    ++decode_tokens;
   }
+  if (out_generated_tokens)
+    *out_generated_tokens = decode_tokens;
 
   auto t_decode_end = Clock::now();
 
@@ -286,8 +291,7 @@ LlamaCppBackend::PrefillResult MlxBackend::Prefill(const std::string &prompt,
   if (first_tok < 0 || first_tok == tokenizer_.EosId())
     return {n_past, true, -1, ""};
 
-  std::string first_piece =
-      tokenizer_.Decode({first_tok}, /*skip_special=*/true);
+  std::string first_piece = tokenizer_.DecodeGeneratedPiece(first_tok);
   return {n_past, true, first_tok, first_piece};
 }
 
@@ -317,22 +321,23 @@ MlxBackend::PrefillPartial(const std::string &prompt, int sequence_id,
   if (first_tok < 0 || first_tok == tokenizer_.EosId())
     return {n_past, true, -1, ""};
 
-  std::string first_piece =
-      tokenizer_.Decode({first_tok}, /*skip_special=*/true);
+  std::string first_piece = tokenizer_.DecodeGeneratedPiece(first_tok);
   return {n_past, true, first_tok, first_piece};
 }
 
 std::string MlxBackend::Decode(
-    int /*n_past*/, int sequence_id, int max_tokens,
+    int n_past, int sequence_id, int max_tokens,
     const std::function<bool(const std::string &, const TokenLogprob *)>
         &on_chunk,
     const std::function<bool()> &should_stop, int logprob_top_n,
     std::vector<TokenLogprob> *out_logprobs, int first_token,
-    const std::vector<std::string> &stop_seqs) {
+    const std::vector<std::string> &stop_seqs, int *out_generated_tokens) {
+  if (out_generated_tokens)
+    *out_generated_tokens = 0;
   if (!engine_ready_)
-    return LlamaCppBackend::Decode(0, sequence_id, max_tokens, on_chunk,
-                                   should_stop, logprob_top_n, out_logprobs,
-                                   first_token, stop_seqs);
+    return LlamaCppBackend::Decode(
+        n_past, sequence_id, max_tokens, on_chunk, should_stop, logprob_top_n,
+        out_logprobs, first_token, stop_seqs, out_generated_tokens);
   if (!tokenizer_.Loaded())
     return "";
 
@@ -348,8 +353,10 @@ std::string MlxBackend::Decode(
     if (should_stop && should_stop())
       break;
 
-    std::string piece = tokenizer_.Decode({current_tok}, /*skip_special=*/true);
-
+    std::string piece = tokenizer_.DecodeGeneratedPiece(current_tok);
+    output += piece;
+    if (out_generated_tokens)
+      ++*out_generated_tokens;
     std::string emit_piece;
     bool stop_hit = ApplyStop(piece, output, stop_seqs, &emit_piece);
 
@@ -430,7 +437,7 @@ MlxBackend::ExecuteUnifiedBatch(const std::vector<UnifiedBatchInput> &inputs) {
       results[i].token = -1;
     } else {
       results[i].token = tok;
-      results[i].piece = tokenizer_.Decode({tok}, /*skip_special=*/true);
+      results[i].piece = tokenizer_.DecodeGeneratedPiece(tok);
     }
   }
   return results;

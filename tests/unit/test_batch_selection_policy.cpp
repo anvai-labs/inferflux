@@ -101,3 +101,14 @@ TEST_CASE("Sort by Score produces correct ordering",
   REQUIRE(items[1].sequence == 20);
   REQUIRE(items[2].sequence == 10);
 }
+
+TEST_CASE("Batch wait leaves a bounded refill window under sustained demand",
+          "[batch_selection_policy][queue_budget]") {
+  using namespace std::chrono_literals;
+  CHECK(RemainingBatchWait(50ms, 10ms, 3, 4) == 40ms);
+  CHECK(RemainingBatchWait(50ms, 100ms, 3, 4) == 5ms);
+  CHECK(RemainingBatchWait(2ms, 100ms, 7, 8) == 2ms);
+  CHECK(RemainingBatchWait(50ms, 100ms, 1, 8) == 0ms);
+  CHECK(RemainingBatchWait(50ms, 100ms, 8, 8) == 0ms);
+  CHECK(RemainingBatchWait(0ms, 0ms, 3, 4) == 0ms);
+}

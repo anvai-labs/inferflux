@@ -44,7 +44,12 @@ graph TD
 | Runtime architecture | [Architecture](Architecture.md) |
 | API surface | [API_SURFACE](API_SURFACE.md) |
 | Configuration | [CONFIG_REFERENCE](CONFIG_REFERENCE.md) |
-| Benchmark results and current CUDA reading | [benchmarks](benchmarks.md) |
+| Same Qwen2.5 3B model on both GPUs | [R9700 and RTX 4000 Ada](QWEN25_GPU_COMPARISON.md) |
+| Local servers with prompt reuse | [InferFlux, llama-server, Ollama and LM Studio](QWEN25_GPU_COMPARISON.md#ollama-and-lm-studio) |
+| Prompt reuse and cache settings | [Cache measurements](CACHE_BENCHMARK.md) |
+| Earlier GGUF and BF16 serving on AMD and NVIDIA | [InferFlux, Ollama and llama-server](LOCAL_SERVING.md) |
+| Desktop client in C | [Desktop integration](DESKTOP_INTEGRATION.md) |
+| Historical ROCm and CUDA benchmarks | [benchmarks](benchmarks.md) |
 | Multi-backend harness reference | [benchmarks](benchmarks.md) (harness appendix) |
 | Monitoring and tuning | [MONITORING](MONITORING.md) |
 | Archived throughput investigations | [ARCHIVE_INDEX](ARCHIVE_INDEX.md) |
@@ -66,6 +71,7 @@ graph TD
 | User workflows | [UserGuide](UserGuide.md) |
 | Incident triage | [Troubleshooting](Troubleshooting.md) |
 | Release process | [ReleaseProcess](ReleaseProcess.md) |
+| InferFlux v0.7.0 | [Changes and upgrade guide](releases/v0.7.0.md) |
 | Installer/package flow | [Quickstart](Quickstart.md) |
 | Startup sizing recommendations | [STARTUP_ADVISOR](STARTUP_ADVISOR.md) |
 | GGUF smoke validation | `scripts/README.md` (GGUF native smoke) |

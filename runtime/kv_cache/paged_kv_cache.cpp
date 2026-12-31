@@ -1,5 +1,6 @@
 #include "runtime/kv_cache/paged_kv_cache.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -7,10 +8,20 @@
 #include <stdexcept>
 
 namespace inferflux {
+namespace {
+std::size_t ValidatePageLimit(std::size_t initial, std::size_t maximum) {
+  const auto limit = maximum == 0 ? initial : maximum;
+  // Primary page IDs and swap handles are both int. The swap tier is 2x.
+  if (limit < initial || limit > std::numeric_limits<int>::max() / 2)
+    throw std::invalid_argument("invalid paged KV page limit");
+  return limit;
+}
+} // namespace
 
 PagedKVCache::PagedKVCache(std::size_t pages, std::size_t page_size_bytes,
-                           EvictionPolicy policy)
-    : page_size_bytes_(page_size_bytes), pages_(pages),
+                           EvictionPolicy policy, std::size_t max_pages)
+    : initial_pages_(pages), max_pages_(ValidatePageLimit(pages, max_pages)),
+      page_size_bytes_(page_size_bytes), pages_(pages),
       host_blocks_(pages * 2), // Default host pool is 2x the primary cache.
       eviction_policy_(policy) {
   clock_ref_bits_.assign(pages, false);
@@ -21,13 +32,13 @@ PagedKVCache::PagedKVCache(std::size_t pages, std::size_t page_size_bytes,
 // Shared by ReservePage and ReserveBlocks; previously duplicated.
 int PagedKVCache::AcquirePageLocked(int candidate) {
   auto &page = pages_[candidate];
+  // Allocation can throw. Publish ownership only after it succeeds.
+  if (page.data.size() != page_size_bytes_ / sizeof(float))
+    page.data.assign(page_size_bytes_ / sizeof(float), 0.0f);
   page.last_used = usage_counter_++;
   page.in_use = true;
   page.ref_count = 1; // Initial reference (§P1b)
   page.dirty = false;
-  if (page.data.size() != page_size_bytes_ / sizeof(float)) {
-    page.data.assign(page_size_bytes_ / sizeof(float), 0.0f);
-  }
   if (static_cast<std::size_t>(candidate) < clock_ref_bits_.size()) {
     clock_ref_bits_[candidate] = true;
   }
@@ -51,36 +62,63 @@ void PagedKVCache::ReleasePageLocked(int page_id) {
     PersistPage(page_id, pages_[page_id].data);
   }
   pages_[page_id].in_use = false;
-  pages_[page_id].data.clear();
+  // Keep the original pool warm. Release burst-only buffers on last use
+  // without renumbering pages that still have outstanding references.
+  if (static_cast<std::size_t>(page_id) < initial_pages_)
+    pages_[page_id].data.clear();
+  else
+    std::vector<float>().swap(pages_[page_id].data);
   pages_[page_id].dirty = false;
   if (static_cast<std::size_t>(page_id) < clock_ref_bits_.size()) {
     clock_ref_bits_[page_id] = false;
   }
 }
 
-int PagedKVCache::ReservePage() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  int candidate = SelectEvictionCandidate();
-  if (candidate < 0) {
-    throw std::runtime_error("KV cache exhausted");
-  }
-  return AcquirePageLocked(candidate);
-}
+int PagedKVCache::ReservePage() { return ReserveBlocks(1).front(); }
 
 std::vector<int> PagedKVCache::ReserveBlocks(std::size_t n) {
+  auto blocks = TryReserveBlocks(n);
+  if (blocks.size() != n)
+    throw std::runtime_error("KV cache exhausted");
+  return blocks;
+}
+
+std::vector<int> PagedKVCache::TryReserveBlocks(std::size_t n) {
+  if (n == 0 || n > max_pages_)
+    return {};
   std::lock_guard<std::mutex> lock(mutex_);
+  const auto free = static_cast<std::size_t>(
+      std::count_if(pages_.begin(), pages_.end(),
+                    [](const auto &page) { return !page.in_use; }));
+  if (n > free && n - free > max_pages_ - pages_.size())
+    return {};
+
   std::vector<int> reserved;
-  reserved.reserve(n);
-  for (std::size_t i = 0; i < n; ++i) {
-    int candidate = SelectEvictionCandidate();
-    if (candidate < 0) {
-      for (int id : reserved) {
-        pages_[id].in_use = false;
-      }
-      throw std::runtime_error(
-          "KV cache exhausted during multi-block allocation");
+  try {
+    reserved.reserve(n);
+    if (n > free) {
+      const auto target = pages_.size() + (n - free);
+      // Reserve all metadata first. A failed allocation must not expose
+      // a partially enlarged CLOCK bitmap, host pool or primary pool.
+      const auto capacity =
+          std::min(max_pages_, std::max(target, 2 * pages_.size()));
+      pages_.reserve(capacity);
+      host_blocks_.reserve(2 * capacity);
+      clock_ref_bits_.reserve(capacity);
+      pages_.resize(target);
+      host_blocks_.resize(2 * target);
+      clock_ref_bits_.resize(target, false);
     }
-    reserved.push_back(AcquirePageLocked(candidate));
+    for (std::size_t i = 0; i < n; ++i) {
+      int candidate = SelectEvictionCandidate();
+      if (candidate < 0)
+        throw std::logic_error("KV page accounting mismatch");
+      reserved.push_back(AcquirePageLocked(candidate));
+    }
+  } catch (const std::bad_alloc &) {
+    for (int id : reserved)
+      ReleasePageLocked(id);
+    return {};
   }
   return reserved;
 }
@@ -347,6 +385,7 @@ PagedKVCache::UsageSnapshot PagedKVCache::GetUsageSnapshot() const {
   std::lock_guard<std::mutex> lock(mutex_);
   UsageSnapshot snapshot;
   snapshot.total_blocks = pages_.size();
+  snapshot.max_blocks = max_pages_;
   snapshot.page_size_bytes = page_size_bytes_;
   for (const auto &page : pages_) {
     if (page.in_use) {

@@ -31,6 +31,22 @@ using json = nlohmann::json;
 namespace inferflux {
 namespace {
 
+TEST_CASE("Prompt cache subjects separate OIDC claims from local identities",
+          "[http_server][prefix_cache]") {
+  HttpServer::AuthContext local;
+  HttpServer::AuthContext oidc;
+  oidc.is_oidc = true;
+  for (const auto &subject :
+       {std::string("anonymous"),
+        ApiKeyAuth::SubjectFromHash(ApiKeyAuth::HashKey("test-key"))}) {
+    local.subject = subject;
+    oidc.subject = subject;
+    CHECK(oidc.CacheSubject() != local.CacheSubject());
+    CHECK(oidc.subject == subject);
+    CHECK(local.subject == subject);
+  }
+}
+
 std::unique_ptr<Scheduler>
 MakeSchedulerWithPrefix(SimpleTokenizer &tokenizer,
                         std::shared_ptr<PagedKVCache> cache,
@@ -62,6 +78,7 @@ std::string ReadAll(int fd) {
 
 class ToolStreamBackend final : public BackendInterface {
 public:
+  int prefill_calls{0};
   bool LoadModel(const std::filesystem::path &,
                  const LlamaBackendConfig &) override {
     return true;
@@ -73,6 +90,7 @@ public:
     return {};
   }
   PrefillResult Prefill(const std::string &, int) override {
+    ++prefill_calls;
     PrefillResult result;
     result.ok = true;
     result.n_past = 1;
@@ -86,7 +104,7 @@ public:
            const std::function<bool(const std::string &, const TokenLogprob *)>
                &on_chunk,
            const std::function<bool()> &, int, std::vector<TokenLogprob> *,
-           const std::vector<std::string> &) override {
+           const std::vector<std::string> &, int * = nullptr) override {
     const std::string text =
         R"(<think>plan</think>Before <tool_call>{"name":"read","arguments":{}}</tool_call> After)";
     if (on_chunk)
@@ -98,7 +116,8 @@ public:
                                               const TokenLogprob *)> &on_chunk,
                      const std::function<bool()> &stop, int top_n,
                      std::vector<TokenLogprob> *logprobs, int,
-                     const std::vector<std::string> &stop_sequences) override {
+                     const std::vector<std::string> &stop_sequences,
+                     int * = nullptr) override {
     return Generate("", max_tokens, on_chunk, stop, top_n, logprobs,
                     stop_sequences);
   }
@@ -178,6 +197,9 @@ TEST_CASE(
           static_cast<ssize_t>(request.size()));
   const auto response = ReadAll(client.fd);
   server.Stop();
+  // This backend has no llama.cpp sequence slots. Generation must use the
+  // common interface without attempting a phased llama.cpp prefill.
+  CHECK(backend->prefill_calls == 0);
   REQUIRE(response.find("HTTP/1.1 200 OK") != std::string::npos);
   if (mode != 0) {
     const std::string expected =
@@ -251,6 +273,70 @@ TEST_CASE(
   REQUIRE(tool_name == "read");
   REQUIRE(usage_frames == 1);
   REQUIRE(finish_frames == 1);
+}
+
+TEST_CASE(
+    "Busy sequence zero returns an overload error instead of a completion",
+    "[http_server][page_pressure][completion_wire]") {
+  class BusyBackend final : public LlamaCppBackend {
+  public:
+    bool IsReady() const override { return true; }
+    int SequenceCapacity() const override { return 1; }
+    int TokenCount(const std::string &) const override { return 1; }
+    std::vector<int> TokenizeForCache(const std::string &) const override {
+      return {1};
+    }
+  };
+  const auto mode = GENERATE(0, 1, 2); // buffered, streaming, multiple choices
+  CAPTURE(mode);
+  SimpleTokenizer tokenizer;
+  ModelInfo info;
+  info.id = "busy";
+  info.ready = true;
+  auto router = std::make_shared<SingleModelRouter>(
+      std::make_shared<BusyBackend>(), info);
+  MetricsRegistry metrics;
+  Scheduler scheduler(tokenizer, std::make_shared<CPUDeviceContext>(), nullptr,
+                      router);
+  auto lease = scheduler.SlotManager()->AcquireLease(42, 1);
+  REQUIRE(lease);
+  auto auth = std::make_shared<ApiKeyAuth>();
+  auth->AddKey("test-key", {"generate"});
+  HttpServer server("127.0.0.1", 0, &scheduler, auth, &metrics, nullptr,
+                    nullptr, nullptr, nullptr, nullptr, nullptr,
+                    HttpServer::TlsConfig{}, 1);
+  server.SetModelReady(true);
+  const auto body = json{{"model", "busy"},
+                         {"prompt", "hello"},
+                         {"stream", mode == 1},
+                         {"n", mode == 2 ? 2 : 1}}
+                        .dump();
+  const auto request =
+      "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+      "Authorization: Bearer test-key\r\nContent-Type: application/json\r\n"
+      "Connection: close\r\nContent-Length: " +
+      std::to_string(body.size()) + "\r\n\r\n" + body;
+  int fds[2];
+  REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  REQUIRE(::write(fds[0], request.data(), request.size()) ==
+          static_cast<ssize_t>(request.size()));
+  REQUIRE(::shutdown(fds[0], SHUT_WR) == 0);
+  HttpServer::ClientSession session;
+  session.fd = fds[1];
+  server.HandleClient(session);
+  ::close(fds[1]);
+  const auto response = ReadAll(fds[0]);
+  ::close(fds[0]);
+  INFO(response);
+  REQUIRE(scheduler.SlotManager()->ReleaseLease(*lease));
+  CHECK(response.find(R"("code":"sequence_overloaded")") != std::string::npos);
+  CHECK(response.find("\"choices\"") == std::string::npos);
+  if (mode == 1) {
+    CHECK(response.find("HTTP/1.1 200") == 0);
+    CHECK(response.find("data: [DONE]") != std::string::npos);
+  } else {
+    CHECK(response.find("HTTP/1.1 503") == 0);
+  }
 }
 
 TEST_CASE("HttpServer model endpoints expose effective runtime policy",
@@ -509,6 +595,9 @@ TEST_CASE("HttpServer admin cache endpoint includes memory payload",
   REQUIRE(body["memory"].contains("inferflux_cuda_model"));
   REQUIRE(body["memory"].contains("inferflux_cuda_kv"));
   REQUIRE(body["memory"].contains("paged_kv"));
+  REQUIRE(body["prefix_policy"]["adaptive_prefix_retention"] == false);
+  REQUIRE(body["prefix_policy"]["checkpoint_budget_bytes"] == 0);
+  REQUIRE(body["prefix_policy"]["checkpoint_entries"] == 0);
 
   REQUIRE(body["memory"]["inferflux_cuda_model"]["model"] == "qwen2.5-3b");
   REQUIRE(body["memory"]["inferflux_cuda_model"]["reserved_bytes"] == 4096);
@@ -521,6 +610,7 @@ TEST_CASE("HttpServer admin cache endpoint includes memory payload",
           1);
 
   REQUIRE(body["memory"]["paged_kv"]["total_blocks"] == 16);
+  REQUIRE(body["memory"]["paged_kv"]["max_blocks"] == 16);
   REQUIRE(body["memory"]["paged_kv"]["used_blocks"] == 2);
   REQUIRE(body["memory"]["paged_kv"]["free_blocks"] == 14);
   REQUIRE(body["memory"]["paged_kv"]["page_size_bytes"] == 1024);

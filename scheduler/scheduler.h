@@ -6,6 +6,7 @@
 #include "runtime/disaggregated/kv_channel.h"
 #include "runtime/kv_cache/paged_kv_cache.h"
 #include "runtime/logprob.h"
+#include "runtime/prefix_cache/prompt_checkpoint.h"
 #include "runtime/prefix_cache/radix_prefix_cache.h"
 #include "runtime/scheduler/sequence_slot_manager.h"
 #include "runtime/speculative/speculative_decoder.h"
@@ -80,9 +81,19 @@ public:
     int batch_accumulation_ms; // Max wait time after first work item arrives
     SchedulerBatchPolicy batch_policy{SchedulerBatchPolicy::kPriorityAge};
     int decode_burst_tokens{0};
+    bool decode_refill{false};
+    bool interleave_refill_prefill{false};
+    bool batch_refill_prefill{false};
+    // Maximum later prompt admissions while this request decodes. Zero is
+    // unlimited.
+    int max_decode_refill_requests{0};
+    // Positive values allow one replacement per N completed decode steps.
+    int min_decode_steps_per_refill{0};
     int chunked_prefill_tokens{512};
     double mixed_prefill_budget_ratio{1.0};
     SessionHandleConfig session_handles{};
+    std::size_t prefix_checkpoint_mib{0};
+    bool adaptive_prefix_retention{false};
     // Optional metrics registry for dependency injection.
     // nullptr (default) falls back to GlobalMetrics().
     MetricsRegistry *metrics{nullptr};
@@ -128,6 +139,7 @@ public:
   PagedKVCache *Cache() const { return cache_.get(); }
   bool SessionHandlesEnabled() const { return config_.session_handles.enabled; }
   bool PrefixReuseEnabled() const;
+  PrefixPolicyStatus PrefixCacheStatus() const;
 
   // Sequence slot allocator for §2.5 phased prefill/decode.
   // Slots are borrowed during Prefill() and returned after full request
@@ -139,7 +151,8 @@ public:
   // can tell a bystander eviction from the loss of their matched donor.
   int AllocSeqSlot(int64_t request_id = -1, uint64_t *generation_out = nullptr,
                    int sequence_capacity = 0, int *evicted_sequences = nullptr,
-                   std::vector<int> *retired_sequence_ids = nullptr);
+                   std::vector<int> *retired_sequence_ids = nullptr,
+                   const BackendInterface *backend = nullptr);
   void FreeSeqSlot(int slot, uint64_t generation = 0,
                    std::shared_ptr<LlamaCppBackend> backend = nullptr);
 
@@ -163,6 +176,9 @@ private:
     // True until the promise is satisfied; guards double set_value when a
     // dying worker loop drains the queues (FailAllQueuedLocked).
     bool promise_valid{true};
+    // Cold full batches can displace the entire prefix cache on admission.
+    bool allow_prefix_donation{true};
+    std::size_t refill_requests_seen{0};
     std::chrono::steady_clock::time_point enqueue_time;
     int priority{0};
     int priority_level{0};
@@ -179,6 +195,20 @@ private:
 private:
   void WorkerLoop();
   void ProcessBatch(BatchSelection selection);
+  using PendingList = std::vector<std::shared_ptr<PendingRequest>>;
+  struct StandalonePrefill;
+  void FinishStandalonePrefill(StandalonePrefill &row,
+                               PrefillResult result = {});
+  void RunRefillPrefills(std::vector<StandalonePrefill> &rows);
+  PendingList PrepareBatch(BatchSelection selection, std::size_t active);
+  // Returns true once a selection has consumed a refill opportunity.
+  bool RefillLocalBatch(std::vector<InferenceRequest *> &rows,
+                        PendingList &owners, PendingList &deferred,
+                        const std::shared_ptr<LlamaCppBackend> &backend);
+  void
+  CompleteLocalRequest(const std::shared_ptr<PendingRequest> &pending,
+                       InferenceResult result,
+                       std::vector<std::shared_ptr<PendingRequest>> &requeue);
   void DecodeWorkerLoop();
   void StartDecodeWorkers();
   void StopDecodeWorkers();
@@ -189,8 +219,7 @@ private:
   ResolveBackends(const std::vector<std::shared_ptr<PendingRequest>> &batch);
   void ReleaseStaleSequenceLease(int slot, uint64_t generation);
   bool RequestUsesSessionHandle(const InferenceRequest &request) const;
-  void ReleaseSessionState(const scheduler::SessionHandleState &state,
-                           std::shared_ptr<LlamaCppBackend> backend_hint);
+  void ReleaseSessionState(const scheduler::SessionHandleState &state);
   void FinalizeSessionLease(PendingRequest *pending, bool commit_state);
   // Release a finished request's session lease OR its paged-block reference,
   // sequence slot, and sequence lease. Callers own the queue mutex decision
@@ -219,11 +248,15 @@ private:
     std::chrono::steady_clock::time_point retired_at;
   };
 
-  BatchSelection BuildBatchLocked();
+  struct RefillBudget {
+    std::size_t slots;
+    std::size_t reserved_tokens;
+    const std::string &model;
+  };
+  BatchSelection BuildBatchLocked(const RefillBudget *refill = nullptr);
 
-  // Swapping logic (§P1c).
+  // Restore queued requests that already carry host handles.
   bool TrySwapIn(InferenceRequest &inf);
-  bool TrySwapOut(InferenceRequest &inf);
 
   SimpleTokenizer &tokenizer_;
   std::shared_ptr<CPUDeviceContext> device_;
@@ -254,6 +287,8 @@ private:
   std::vector<std::thread> decode_workers_;
   bool use_decode_workers_{false};
   std::atomic<bool> stop_{false};
+  // The executor borrows the same slot pool for standalone generation.
+  std::unique_ptr<scheduler::SequenceSlotManager> slot_manager_;
   std::unique_ptr<BatchExecutor> executor_;
   std::atomic<uint64_t> next_batch_id_{0};
   std::atomic<uint64_t> next_sequence_{0};
@@ -261,6 +296,7 @@ private:
   FairnessConfig fairness_config_;
   DisaggregatedConfig disagg_config_;
   Config config_;
+  PromptCheckpointCache checkpoints_;
   std::unique_ptr<IBatchSelectionPolicy> batch_policy_;
   MetricsRegistry *metrics_; // Non-owning; defaults to &GlobalMetrics().
   mutable std::mutex model_selection_options_mutex_;
@@ -269,8 +305,6 @@ private:
   std::atomic<int> live_decode_workers_{
       0}; // live thread count; 0 = no pool or all exited
 
-  // Universal sequence slot manager for KV cache tracking across both backends.
-  std::unique_ptr<scheduler::SequenceSlotManager> slot_manager_;
   std::mutex deferred_sequence_retirements_mutex_;
   std::vector<DeferredSequenceRetirement> deferred_sequence_retirements_;
   std::unique_ptr<scheduler::SessionHandleManager> session_handle_manager_;

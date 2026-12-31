@@ -771,6 +771,22 @@ void MetricsRegistry::RecordCudaLaneWorkerRestart() {
   cuda_lane_worker_restarts_.fetch_add(1, std::memory_order_relaxed);
 }
 
+void MetricsRegistry::RecordRefillPrefillBatch(std::size_t rows,
+                                               std::size_t retries) {
+  std::lock_guard<std::mutex> lock(scheduler_step_metrics_mutex_);
+  ++refill_prefill_batches_;
+  refill_prefill_rows_ += rows;
+  refill_prefill_retries_ += retries;
+}
+
+void MetricsRegistry::RecordPhasedTime(double backend_ms, double admission_ms,
+                                       double other_ms) {
+  std::lock_guard<std::mutex> lock(scheduler_step_metrics_mutex_);
+  phased_backend_us_ += std::llround(backend_ms * 1000);
+  phased_admission_us_ += std::llround(admission_ms * 1000);
+  phased_other_us_ += std::llround(other_ms * 1000);
+}
+
 void MetricsRegistry::RecordDecodeStepLoops(const std::string &mode,
                                             std::size_t loops) {
   if (loops == 0) {
@@ -1319,6 +1335,34 @@ std::string MetricsRegistry::RenderPrometheus() const {
   out << "inferflux_scheduler_prefix_affinity_matched_tokens_total{backend=\""
       << backend << "\"} " << scheduler_prefix_affinity_matched_tokens_.load()
       << "\n";
+
+  out << "# HELP inferflux_scheduler_phased_time_us_total Wall time in "
+         "completed unified phased groups by phase, in microseconds\n";
+  out << "# TYPE inferflux_scheduler_phased_time_us_total counter\n";
+  {
+    std::lock_guard<std::mutex> lock(scheduler_step_metrics_mutex_);
+    out << "# HELP inferflux_scheduler_refill_prefill_batches_total Standalone "
+           "multi-prompt refill calls\n"
+        << "# TYPE inferflux_scheduler_refill_prefill_batches_total counter\n"
+        << "inferflux_scheduler_refill_prefill_batches_total "
+        << refill_prefill_batches_ << "\n"
+        << "# HELP inferflux_scheduler_refill_prefill_rows_total Prompts in "
+           "multi-prompt refill calls\n"
+        << "# TYPE inferflux_scheduler_refill_prefill_rows_total counter\n"
+        << "inferflux_scheduler_refill_prefill_rows_total "
+        << refill_prefill_rows_ << "\n"
+        << "# HELP inferflux_scheduler_refill_prefill_retries_total Batched "
+           "refill prompts retried individually\n"
+        << "# TYPE inferflux_scheduler_refill_prefill_retries_total counter\n"
+        << "inferflux_scheduler_refill_prefill_retries_total "
+        << refill_prefill_retries_ << "\n";
+    out << "inferflux_scheduler_phased_time_us_total{phase=\"backend\"} "
+        << phased_backend_us_ << "\n"
+        << "inferflux_scheduler_phased_time_us_total{phase=\"admission\"} "
+        << phased_admission_us_ << "\n"
+        << "inferflux_scheduler_phased_time_us_total{phase=\"other\"} "
+        << phased_other_us_ << "\n";
+  }
 
   out << "# HELP inferflux_scheduler_decode_step_loops_total Decode-step loop "
          "iterations executed by mode\n";

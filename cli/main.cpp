@@ -28,9 +28,11 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using json = nlohmann::json;
@@ -96,6 +98,38 @@ bool ParseStrictBoolValue(const std::string &raw, bool *value_out) {
     return true;
   }
   return false;
+}
+
+// Validate before a restart stops the current server. Both foreground and
+// background launchers inherit these values without writing the config.
+bool ApplyPrefixOption(const std::string &flag, const std::string &value) {
+  const char *name = nullptr;
+  std::size_t size = 0;
+  bool enabled = false;
+  if (flag == "--prefix-cache-capacity" &&
+      inferflux::ParseNonnegativeSize(value, size)) {
+    name = "INFERFLUX_PREFIX_CACHE_CAPACITY";
+  } else if (flag == "--prefix-checkpoint-mib" &&
+             inferflux::ParseNonnegativeSize(value, size, inferflux::kMaxMiB)) {
+    name = "INFERFLUX_PREFIX_CHECKPOINT_MIB";
+  } else if (flag == "--adaptive-prefix-retention" &&
+             ParseStrictBoolValue(value, &enabled)) {
+    name = "INFERFLUX_ADAPTIVE_PREFIX_RETENTION";
+  } else {
+    std::cerr << "inferctl: " << flag
+              << (flag == "--adaptive-prefix-retention"
+                      ? " requires true or false\n"
+                      : " requires a nonnegative integer within range\n");
+    return false;
+  }
+#ifdef _WIN32
+  const int rc = _putenv_s(name, value.c_str());
+#else
+  const int rc = setenv(name, value.c_str(), 1);
+#endif
+  if (rc != 0)
+    std::cerr << "inferctl: unable to apply " << flag << "\n";
+  return rc == 0;
 }
 
 bool ParsePrometheusMetricValue(const std::string &metrics_body,
@@ -442,6 +476,31 @@ void PrintAdminPoolsRow(const std::string &label, const std::string &value) {
   std::cout << std::left << std::setw(kLabelW) << label << value << "\n";
 }
 
+void PrintAdminCacheTable(const json &payload) {
+  const auto policy = payload.value("prefix_policy", json::object());
+  auto row = [](const char *label, const json &source, const char *key) {
+    PrintAdminPoolsRow(label,
+                       JsonValueToText(source.value(key, json(nullptr))));
+  };
+  PrintAdminPoolsSectionHeader("PREFIX CACHE");
+  PrintAdminPoolsRow(
+      "Nodes / capacity",
+      JsonThresholdPair(payload.value("size", json(nullptr)),
+                        payload.value("capacity", json(nullptr))));
+  row("Lookup hits", payload, "hits");
+  row("Reused tokens", payload, "kv_reuse_tokens");
+  row("Adaptive retention", policy, "adaptive_prefix_retention");
+  row("Skipped donations", policy, "skipped_donations");
+  PrintAdminPoolsRow(
+      "Checkpoint bytes / budget",
+      JsonThresholdPair(
+          policy.value("checkpoint_bytes", json(nullptr)),
+          policy.value("checkpoint_budget_bytes", json(nullptr))));
+  row("Checkpoint entries", policy, "checkpoint_entries");
+  row("Checkpoint saves", policy, "checkpoint_saves");
+  row("Checkpoint restores", policy, "checkpoint_restores");
+}
+
 void PrintAdminPoolsTable(const json &payload) {
   if (!payload.is_object() || !payload.contains("pool_health") ||
       !payload.contains("scheduler") || !payload.contains("distributed_kv")) {
@@ -549,6 +608,9 @@ void PrintUsage() {
       << "  inferctl serve [--config ~/.inferflux/config.yaml] [--no-ui]\n"
       << "      Launch inferfluxd using the specified config (defaults to "
          "~/.inferflux/config.yaml).\n"
+      << "  Cache options for serve, server start and server restart\n"
+      << "      --prefix-cache-capacity N  --prefix-checkpoint-mib N\n"
+      << "      --adaptive-prefix-retention true|false\n"
       << "  inferctl status [--host 127.0.0.1] [--port 8080] [--api-key KEY]\n"
       << "  inferctl completion --prompt 'Hello' [--model MODEL] [--max-tokens "
          "N] [--stream]\n"
@@ -573,11 +635,12 @@ void PrintUsage() {
          "NAME] [--default] [--json]\n"
          "                       | --unload ID | --set-default ID [--host ... "
          "--port ... --api-key KEY]\n"
-      << "  inferctl admin cache [--status] [--host ... --port ... --api-key "
+      << "  inferctl admin cache [--status] [--json|--table] [--host ... "
+         "--port ... --api-key "
          "KEY]\n"
-      << "  inferctl admin cache --warm --tokens ID,ID,... --completion TEXT\n"
-         "                       [--completion-tokens N] [--host ... --port "
+      << "  inferctl admin cache --warm --tokens ID,ID,... [--host ... --port "
          "... --api-key KEY]\n"
+      << "      Seed radix metadata only. This does not compute KV state.\n"
       << "  inferctl admin api-keys [--list | --add KEY --scopes read,admin | "
          "--remove KEY]\n"
       << "  inferctl models [--id MODEL_ID] [--host 127.0.0.1] [--port 8080] "
@@ -586,8 +649,9 @@ void PrintUsage() {
          "(GET /v1/models/{id}); requires 'read' scope.\n";
 }
 
-bool ProcessStreamChunks(std::string &buffer, std::string *accumulated) {
-  bool done = false;
+enum class StreamState { kPending, kDone, kError };
+
+StreamState ProcessStreamChunks(std::string &buffer, std::string *accumulated) {
   while (true) {
     auto data_pos = buffer.find("data:");
     if (data_pos == std::string::npos) {
@@ -602,11 +666,14 @@ bool ProcessStreamChunks(std::string &buffer, std::string *accumulated) {
         Trim(buffer.substr(data_pos + 5, end_pos - (data_pos + 5)));
     buffer.erase(0, end_pos + 2);
     if (chunk == "[DONE]") {
-      done = true;
-      break;
+      return StreamState::kDone;
     }
     try {
       auto j = json::parse(chunk);
+      if (j.contains("error")) {
+        std::cerr << "inferctl: " << chunk << '\n';
+        return StreamState::kError;
+      }
       if (j.contains("choices") && j["choices"].is_array() &&
           !j["choices"].empty()) {
         auto &delta = j["choices"][0];
@@ -621,7 +688,7 @@ bool ProcessStreamChunks(std::string &buffer, std::string *accumulated) {
     } catch (const json::exception &) {
     }
   }
-  return done;
+  return StreamState::kPending;
 }
 
 bool ReceiveStream(inferflux::HttpClient &client,
@@ -630,32 +697,49 @@ bool ReceiveStream(inferflux::HttpClient &client,
   std::string buffer;
   char temp[4096];
   ssize_t read_bytes = 0;
-  bool headers_done = false;
+  int status = 0;
+  StreamState state = StreamState::kPending;
   while ((read_bytes = client.RecvRaw(conn, temp, sizeof(temp))) > 0) {
     buffer.append(temp, temp + read_bytes);
-    if (!headers_done) {
+    if (!status) {
       auto header_end = buffer.find("\r\n\r\n");
-      if (header_end != std::string::npos) {
-        headers_done = true;
-        buffer.erase(0, header_end + 4);
-      } else {
+      if (header_end == std::string::npos) {
         continue;
       }
+      std::istringstream headers(buffer.substr(0, header_end));
+      std::string version;
+      if (!(headers >> version >> status) || status == 0) {
+        break;
+      }
+      buffer.erase(0, header_end + 4);
     }
-    if (ProcessStreamChunks(buffer, accumulated)) {
+    // A rejection before streaming returns an ordinary HTTP error body.
+    if (!IsHttpSuccess(status)) {
+      continue;
+    }
+    state = ProcessStreamChunks(buffer, accumulated);
+    if (state != StreamState::kPending) {
       break;
     }
   }
-  std::cout << std::endl;
   client.CloseRaw(conn);
-  return true;
+  if (!status) {
+    std::cerr << "inferctl: missing or invalid HTTP response\n";
+  } else if (!IsHttpSuccess(status)) {
+    std::cerr << "inferctl: HTTP " << status << ": " << buffer << '\n';
+  } else if (state == StreamState::kPending) {
+    std::cerr << "inferctl: stream ended before [DONE]\n";
+  }
+  std::cout << std::endl;
+  return state == StreamState::kDone;
 }
 
-void InteractiveChat(const std::string &host, int port,
-                     const std::string &api_key, const std::string &model,
-                     int max_tokens, bool stream) {
+int InteractiveChat(const std::string &host, int port,
+                    const std::string &api_key, const std::string &model,
+                    int max_tokens, bool stream) {
   inferflux::HttpClient client;
   std::vector<ChatMessage> history;
+  int exit_code = 0;
   std::cout << "Interactive chat session. Type /exit to quit." << std::endl;
   std::string line;
   while (true) {
@@ -676,9 +760,20 @@ void InteractiveChat(const std::string &host, int port,
     if (stream) {
       auto conn =
           client.SendRaw("POST", url, payload.dump(), AuthHeaders(api_key));
-      ReceiveStream(client, conn, &assistant);
+      if (!ReceiveStream(client, conn, &assistant)) {
+        history.pop_back();
+        exit_code = 1;
+        continue;
+      }
     } else {
       auto resp = client.Post(url, payload.dump(), AuthHeaders(api_key));
+      if (!IsHttpSuccess(resp.status)) {
+        std::cerr << "inferctl: HTTP " << resp.status << ": " << resp.body
+                  << '\n';
+        history.pop_back();
+        exit_code = 1;
+        continue;
+      }
       try {
         auto j = json::parse(resp.body);
         if (j.contains("choices") && j["choices"].is_array() &&
@@ -696,6 +791,7 @@ void InteractiveChat(const std::string &host, int port,
     }
     history.push_back({"assistant", assistant});
   }
+  return exit_code;
 }
 
 bool ResolveBestGguf(inferflux::HttpClient &client, const std::string &repo,
@@ -1623,6 +1719,17 @@ int main(int argc, char **argv) {
       serve_config_override = argv[++i];
     } else if (arg == "--no-ui") {
       serve_no_ui = true;
+    } else if (arg == "--prefix-cache-capacity" ||
+               arg == "--prefix-checkpoint-mib" ||
+               arg == "--adaptive-prefix-retention") {
+      if (command != "serve" &&
+          !(command == "server" && (std::string(argv[2]) == "start" ||
+                                    std::string(argv[2]) == "restart"))) {
+        std::cerr << "inferctl: " << arg << " is a startup option\n";
+        return 1;
+      }
+      if (!ApplyPrefixOption(arg, i + 1 < argc ? argv[++i] : ""))
+        return 1;
     } else if ((arg == "--message" || arg == "-m") && i + 1 < argc) {
       std::string raw = argv[++i];
       auto colon = raw.find(':');
@@ -2332,14 +2439,19 @@ int main(int argc, char **argv) {
       if (target == "cache") {
         bool status = false;
         bool do_warm = false;
+        bool output_table = false;
+        bool output_json = false;
         std::string warm_tokens_str;
         std::string warm_completion;
         bool warm_completion_tokens_set = false;
-        int warm_completion_tokens = 0;
         for (int i = 3; i < argc; ++i) {
           std::string arg = argv[i];
           if (arg == "--status") {
             status = true;
+          } else if (arg == "--table") {
+            output_table = true;
+          } else if (arg == "--json") {
+            output_json = true;
           } else if (arg == "--warm") {
             do_warm = true;
           } else if (arg == "--tokens") {
@@ -2361,9 +2473,10 @@ int main(int argc, char **argv) {
                                         &completion_tokens_value)) {
               return 1;
             }
-            try {
-              warm_completion_tokens = std::stoi(completion_tokens_value);
-            } catch (const std::exception &) {
+            std::size_t count = 0;
+            if (!inferflux::ParseNonnegativeSize(
+                    completion_tokens_value, count,
+                    std::numeric_limits<int>::max())) {
               std::cerr
                   << "inferctl admin cache: --completion-tokens must be an "
                      "integer"
@@ -2372,6 +2485,15 @@ int main(int argc, char **argv) {
             }
             warm_completion_tokens_set = true;
           }
+        }
+        if (output_json && output_table) {
+          std::cerr << "inferctl admin cache: choose at most one of --json, "
+                       "--table\n";
+          return 1;
+        }
+        if (output_table && do_warm) {
+          std::cerr << "inferctl admin cache: --table only applies to status\n";
+          return 1;
         }
         if (status && do_warm) {
           std::cerr << "inferctl admin cache: choose exactly one of --status "
@@ -2404,26 +2526,31 @@ int main(int argc, char **argv) {
                       << std::endl;
             return 1;
           }
-          if (warm_completion.empty()) {
-            std::cerr << "inferctl admin cache: --completion is required with "
-                         "--warm"
-                      << std::endl;
+          if (warm_completion_tokens_set && warm_completion.empty()) {
+            std::cerr << "inferctl admin cache: --completion-tokens requires "
+                         "--completion\n";
             return 1;
           }
+          if (!warm_completion.empty())
+            std::cerr << "inferctl admin cache: legacy completion options are "
+                         "ignored. Warming seeds radix metadata only.\n";
           json tokens_arr = json::array();
+          if (warm_tokens_str.back() == ',') {
+            std::cerr << "Invalid token id after trailing comma\n";
+            return 1;
+          }
           std::stringstream tok_ss(warm_tokens_str);
           std::string tok;
           while (std::getline(tok_ss, tok, ',')) {
-            try {
-              tokens_arr.push_back(std::stoi(Trim(tok)));
-            } catch (const std::exception &) {
+            std::size_t token = 0;
+            if (!inferflux::ParseNonnegativeSize(
+                    Trim(tok), token, std::numeric_limits<int>::max())) {
               std::cerr << "Invalid token id: " << tok << "\n";
               return 1;
             }
+            tokens_arr.push_back(token);
           }
-          json body_j{{"tokens", tokens_arr},
-                      {"completion", warm_completion},
-                      {"completion_tokens", warm_completion_tokens}};
+          json body_j{{"tokens", std::move(tokens_arr)}};
           auto resp = client.Post(BuildUrl(host, port, "/v1/admin/cache/warm"),
                                   body_j.dump(), headers);
           return PrintJsonResponseAndReturn(resp,
@@ -2431,6 +2558,10 @@ int main(int argc, char **argv) {
         }
         auto resp =
             client.Get(BuildUrl(host, port, "/v1/admin/cache"), headers);
+        if (output_table && IsHttpSuccess(resp.status)) {
+          PrintAdminCacheTable(json::parse(resp.body));
+          return 0;
+        }
         return PrintJsonResponseAndReturn(resp,
                                           "inferctl admin cache --status");
       }
@@ -2582,30 +2713,19 @@ int main(int argc, char **argv) {
       }
       return 0;
     }
-    if (command == "completion") {
-      if (prompt.empty()) {
-        std::cerr << "--prompt is required" << std::endl;
-        return 1;
+    if (command == "chat" || command == "completion") {
+      if (command == "chat" && interactive_mode) {
+        return InteractiveChat(host, port, api_key, model, max_tokens,
+                               stream_mode);
       }
-      // Use /v1/chat/completions (the legacy /v1/completions is deprecated).
-      std::vector<ChatMessage> msgs{{"user", prompt}};
-      auto payload = BuildChatPayload(msgs, model, max_tokens, stream_mode);
-      std::string url = BuildUrl(host, port, "/v1/chat/completions");
-      if (stream_mode) {
-        auto conn = client.SendRaw("POST", url, payload.dump(), headers);
-        ReceiveStream(client, conn, nullptr);
-      } else {
-        auto resp = client.Post(url, payload.dump(), headers);
-        std::cout << resp.body << std::endl;
-      }
-      return 0;
-    }
-    if (command == "chat") {
-      if (interactive_mode) {
-        InteractiveChat(host, port, api_key, model, max_tokens, stream_mode);
-        return 0;
-      }
-      if (chat_messages.empty()) {
+      if (command == "completion") {
+        if (prompt.empty()) {
+          std::cerr << "--prompt is required" << std::endl;
+          return 1;
+        }
+        // Use /v1/chat/completions (the legacy /v1/completions is deprecated).
+        chat_messages = {{"user", prompt}};
+      } else if (chat_messages.empty()) {
         if (prompt.empty()) {
           std::cerr << "Provide at least one --message role:text or --prompt"
                     << std::endl;
@@ -2618,12 +2738,10 @@ int main(int argc, char **argv) {
       std::string url = BuildUrl(host, port, "/v1/chat/completions");
       if (stream_mode) {
         auto conn = client.SendRaw("POST", url, payload.dump(), headers);
-        ReceiveStream(client, conn, nullptr);
-      } else {
-        auto resp = client.Post(url, payload.dump(), headers);
-        std::cout << resp.body << std::endl;
+        return ReceiveStream(client, conn, nullptr) ? 0 : 1;
       }
-      return 0;
+      return PrintJsonResponseAndReturn(
+          client.Post(url, payload.dump(), headers));
     }
   } catch (const std::exception &ex) {
     std::cerr << "inferctl error: " << ex.what() << std::endl;

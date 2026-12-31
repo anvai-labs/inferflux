@@ -40,6 +40,33 @@ flowchart LR
 | `inferctl server restart [--config PATH] [--no-wait]` | stop + start |
 | `inferctl server logs [--tail N]` | tail/follow server log |
 
+### Prefix cache controls
+
+`inferctl serve`, `inferctl server start` and `inferctl server restart`
+accept `--prefix-cache-capacity N`, `--prefix-checkpoint-mib N` and
+`--adaptive-prefix-retention true|false`. These flags set the
+[corresponding environment variables](CONFIG_REFERENCE.md#prefix-reuse-across-requests)
+for the launched process, overriding inherited values for that invocation.
+They leave the YAML file unchanged.
+
+```bash
+./build/inferctl server start --config config/server.yaml \
+  --prefix-cache-capacity 256 --prefix-checkpoint-mib 512 \
+  --adaptive-prefix-retention true
+./build/inferctl admin cache --status --table
+```
+
+Use an admin-scoped `INFERCTL_API_KEY` for status. Omit `--table` for JSON.
+Compare checkpoint saves and restores with reused tokens under your workload.
+A lookup hit alone does not establish that the model skipped prefill.
+
+To seed radix metadata while the cache has no live sequence donors, use
+`inferctl admin cache --warm --tokens 1,2,3` with an admin key. The
+`metadata_only` result means no model computation took place. Use a real
+generation request to populate reusable KV state. Older scripts can still
+pass `--completion TEXT` and `--completion-tokens N`. The CLI warns and
+omits those values from the request.
+
 ### Local file paths
 
 | File | Location |
@@ -117,7 +144,34 @@ curl -s http://127.0.0.1:8080/healthz
 ./build/inferctl admin models --unload model-a --api-key <ADMIN_KEY>
 ```
 
-### 6.3 Routing policy
+An idle config-loaded default model can be unloaded without restarting the
+server; the router chooses another registered model as the default. Startup
+references are released once initialization finishes. Actual serving leases,
+including an enabled speculative decoder's draft-model reference, still block
+unload with HTTP 409. Stop dependent work before attempting that transition.
+An unloaded model ID remains retired for the lifetime of the process; this
+change does not enable reloading the same ID without a restart.
+
+The real CPU-model regression is opt-in and requires an existing small GGUF:
+
+```bash
+INFERFLUX_LIFECYCLE_MODEL_PATH=/abs/path/small.gguf \
+  ctest --test-dir build -R '^StartupModelUnloadTests$' -V
+```
+
+Without that environment variable its two cases are skipped. This test checks
+idle unload and the speculative-owner refusal in separate disposable servers;
+it does not qualify GPU memory release or service restoration.
+
+### 6.3 Model swapping
+
+For a deliberate lineup change (exchanging the default model), use the
+config-variant + restart path — the lifecycle API's retired-id rule ends
+an A→B→A swap at a restart anyway. Measured evidence, the swap config
+shape, and a workload-grounded recommendation live in
+[MODEL_SWAP.md](MODEL_SWAP.md).
+
+### 6.4 Routing policy
 
 ```bash
 ./build/inferctl admin routing --get --api-key <ADMIN_KEY>
@@ -128,7 +182,7 @@ curl -s http://127.0.0.1:8080/healthz
   --api-key <ADMIN_KEY>
 ```
 
-### 6.4 API key rotation
+### 6.5 API key rotation
 
 ```bash
 ./build/inferctl admin api-keys --add new-key-001 --scopes generate,read,admin --api-key <ADMIN_KEY>

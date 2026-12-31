@@ -14,6 +14,7 @@ import socket
 import threading
 from collections import deque
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.dirname(__file__))
 from process_helper import start_server_process, stop_server_process
@@ -24,6 +25,142 @@ SERVER_FAIL_PORT = SERVER_PORT + 1
 SERVER_STRICT_PORT = SERVER_PORT + 2
 SERVER_BIN = os.environ.get("INFERFLUX_SERVER_BIN", "./build/inferfluxd")
 INFERCTL_BIN = os.environ.get("INFERCTL_BIN", "./build/inferctl")
+
+
+class InferctlGenerationTests(unittest.TestCase):
+    """Exercise both overload responses without requiring a real GPU slot."""
+
+    def setUp(self):
+        self.requests = []
+        requests = self.requests
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                request = json.loads(
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                )
+                requests.append(request)
+                prompt = request["messages"][-1]["content"]
+                stream = request["stream"] and prompt != "reject"
+                error = prompt in ("overload", "reject")
+                if error:
+                    payload = {
+                        "error": {
+                            "code": "sequence_overloaded",
+                            "message": "sequence_overloaded",
+                            "type": "inferflux_error",
+                        }
+                    }
+                else:
+                    key = "delta" if stream else "message"
+                    payload = {"choices": [{key: {"content": "reply"}}]}
+                body = json.dumps(payload)
+                if stream:
+                    body = f"data: {body}\n\n"
+                    if prompt != "truncated":
+                        body += "data: [DONE]\n\n"
+                self.send_response(503 if error and not stream else 200)
+                self.send_header(
+                    "Content-Type",
+                    "text/event-stream" if stream else "application/json",
+                )
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+        server = HTTPServer((SERVER_HOST, 0), Handler)
+        self.addCleanup(server.server_close)
+        self.port = server.server_port
+        thread = threading.Thread(
+            target=server.serve_forever, args=(0.01,), daemon=True
+        )
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+
+    def run_cli(self, command, prompt, stream, interactive=False):
+        args = [INFERCTL_BIN, command, "--host", SERVER_HOST, "--port", str(self.port)]
+        args.extend(["--api-key", "dev-key-123"])
+        if stream:
+            args.append("--stream")
+        if interactive:
+            args.append("--interactive")
+        elif command == "chat":
+            args.extend(["--message", f"user:{prompt}"])
+        else:
+            args.extend(["--prompt", prompt])
+        return subprocess.run(
+            args,
+            input=prompt if interactive else None,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+
+    def test_generation_exit_status_and_output(self):
+        for command in ("chat", "completion"):
+            for stream in (True, False):
+                with self.subTest(command=command, stream=stream):
+                    good = self.run_cli(command, "hello", stream)
+                    self.assertEqual(good.returncode, 0, good.stderr)
+                    if stream:
+                        self.assertEqual(good.stdout.strip(), "reply")
+                    else:
+                        self.assertEqual(
+                            json.loads(good.stdout)["choices"][0]["message"]["content"],
+                            "reply",
+                        )
+                    bad = self.run_cli(command, "overload", stream)
+                    self.assertEqual(bad.returncode, 1)
+                    if stream:
+                        self.assertIn("sequence_overloaded", bad.stderr)
+                        self.assertFalse(bad.stdout.strip())
+                    else:
+                        self.assertEqual(
+                            json.loads(bad.stdout)["error"]["code"],
+                            "sequence_overloaded",
+                        )
+
+    def test_stream_rejection_and_early_disconnect(self):
+        for prompt, detail in (
+            ("reject", "sequence_overloaded"),
+            ("truncated", "[DONE]"),
+        ):
+            with self.subTest(prompt=prompt):
+                result = self.run_cli("chat", prompt, stream=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(detail, result.stderr)
+
+    def test_interactive_success(self):
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                result = self.run_cli(
+                    "chat", "hello\n/exit\n", stream, interactive=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.count("reply"), 1)
+
+    def test_interactive_history_skips_failed_turns(self):
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                result = self.run_cli(
+                    "chat", "first\noverload\nnext\n/exit\n", stream, interactive=True
+                )
+                self.assertEqual(
+                    self.requests[-1]["messages"],
+                    [
+                        {"role": "user", "content": "first"},
+                        {"role": "assistant", "content": "reply"},
+                        {"role": "user", "content": "next"},
+                    ],
+                )
+                self.assertEqual(result.stdout.count("reply"), 2)
+                self.assertIn("sequence_overloaded", result.stderr)
+                self.assertEqual(result.returncode, 1)
+
 
 class StubIntegrationTests(unittest.TestCase):
     @classmethod
@@ -246,8 +383,21 @@ class StubIntegrationTests(unittest.TestCase):
                 self.assertIn("encoding_format", body)
 
     def test_cache_warm(self):
-        resp, body = self._post("/v1/admin/cache/warm", {"tokens": [1, 2, 3], "block_table": [100]})
-        self.assertEqual(resp.status, 200, msg=f"Status: {resp.status}, Body: {body}")
+        for payload in ({"tokens": [1, 2, 3]},
+                        {"tokens": [1, 2, 3], "block_table": [100]},
+                        {"tokens": [1, 2, 3], "completion": "legacy", "completion_tokens": 1}):
+            with self.subTest(payload=payload):
+                resp, body = self._post("/v1/admin/cache/warm", payload)
+                self.assertEqual(resp.status, 200, body)
+                self.assertTrue(json.loads(body)["metadata_only"])
+
+    def test_cache_warm_rejects_malformed_ids(self):
+        for payload in ({}, {"tokens": []}, {"tokens": [True]}, {"tokens": [1.5]},
+                        {"tokens": ["1"]}, {"tokens": [1 << 32]}, {"tokens": [-1]},
+                        {"tokens": [1], "block_table": []}, {"tokens": [1], "block_table": "1"}):
+            with self.subTest(payload=payload):
+                resp, body = self._post("/v1/admin/cache/warm", payload)
+                self.assertEqual(resp.status, 400, body)
 
     def test_tokenize_requires_input(self):
         resp, body = self._post("/v1/tokenize", {"model": "default"})
@@ -448,6 +598,25 @@ class StubIntegrationTests(unittest.TestCase):
         )
         self.assertIn("choose exactly one of --status or --warm", result.stderr)
 
+    def test_inferctl_admin_cache_formats(self):
+        for flags in ([], ["--json"]):
+            result = self._run_inferctl(["admin", "cache", "--status", *flags])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("checkpoint_budget_bytes", json.loads(result.stdout)["prefix_policy"])
+        table = self._run_inferctl(["admin", "cache", "--table"])
+        self.assertEqual(table.returncode, 0, table.stderr)
+        for name in ("PREFIX CACHE", "Adaptive retention", "Checkpoint bytes",
+                     "Checkpoint restores", "Skipped donations", "Reused tokens"):
+            self.assertIn(name, table.stdout)
+        conflict = self._run_inferctl(["admin", "cache", "--table", "--json"])
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn("choose at most one", conflict.stderr)
+        for flags in (["--warm", "--table"], ["--prefix-cache-capacity", "0"]):
+            result = self._run_inferctl(["admin", "cache", *flags])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("only applies to status" if "--warm" in flags else "startup option",
+                          result.stderr)
+
     def test_inferctl_admin_cache_tokens_requires_warm(self):
         result = self._run_inferctl(["admin", "cache", "--tokens", "1,2,3"])
         self.assertNotEqual(
@@ -466,14 +635,26 @@ class StubIntegrationTests(unittest.TestCase):
         )
         self.assertIn("--tokens is required with --warm", result.stderr)
 
-    def test_inferctl_admin_cache_warm_requires_completion(self):
-        result = self._run_inferctl(["admin", "cache", "--warm", "--tokens", "1,2,3"])
-        self.assertNotEqual(
-            result.returncode,
-            0,
-            msg=f"rc={result.returncode} stdout={result.stdout} stderr={result.stderr}",
-        )
-        self.assertIn("--completion is required with --warm", result.stderr)
+    def test_inferctl_admin_cache_warm_tokens_only(self):
+        args = ["admin", "cache", "--warm", "--tokens", "42, 17, 0"]
+        for extra in ([], ["--completion", "legacy", "--completion-tokens", "1"]):
+            with self.subTest(extra=extra):
+                result = self._run_inferctl(args + extra)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                payload = json.loads(result.stdout)
+                self.assertEqual(payload["status"], "ok")
+                self.assertTrue(payload["metadata_only"])
+                self.assertGreater(payload["size"], 0)
+                if extra:
+                    self.assertIn("ignored", result.stderr)
+        result = self._run_inferctl(args + ["--completion-tokens", "1"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--completion-tokens requires --completion", result.stderr)
+        for ids in ("1,", "1,,3", "42bad", "1,-2", "4294967296"):
+            with self.subTest(ids=ids):
+                result = self._run_inferctl(args[:-1] + [ids])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Invalid token id", result.stderr)
 
     def test_inferctl_admin_cache_completion_tokens_requires_integer(self):
         result = self._run_inferctl(
@@ -1362,14 +1543,15 @@ class StubIntegrationReasoningTests(unittest.TestCase):
 
 
 
-class StubIntegrationEndpointRateTests(unittest.TestCase):
+class DisposableServerTests(unittest.TestCase):
     # Existing process helper protects shared listeners; every case owns a
     # disposable config/store and uses an ephemeral loopback port.
     ENDPOINTS = ("    generation: {requests_per_minute: 1, burst: 1}\n"
                  "    embeddings: {requests_per_minute: 1, burst: 1}\n")
 
     @contextmanager
-    def _server(self, directory, endpoints=ENDPOINTS, aggregate="600", expect_ready=True, full_config=None):
+    def _server(self, directory, endpoints=ENDPOINTS, aggregate="600", expect_ready=True,
+                full_config=None, overrides=None):
         directory = Path(directory)
         config = directory / "server.yaml"
         text = Path("config/server.yaml").read_text() if full_config is None else full_config
@@ -1380,6 +1562,10 @@ class StubIntegrationEndpointRateTests(unittest.TestCase):
             sock.bind((SERVER_HOST, 0))
             port = sock.getsockname()[1]
         env = os.environ.copy()
+        for key in ("INFERFLUX_PREFIX_CACHE_CAPACITY", "INFERFLUX_PREFIX_CHECKPOINT_MIB",
+                    "INFERFLUX_ADAPTIVE_PREFIX_RETENTION"):
+            env.pop(key, None)
+        env.update(overrides or {})
         env.update(INFERFLUX_HOST_OVERRIDE=SERVER_HOST, INFERFLUX_PORT_OVERRIDE=str(port),
                    INFERFLUX_MODEL_PATH="", INFERFLUX_RATE_LIMIT_PER_MINUTE=aggregate,
                    INFERFLUX_POLICY_STORE=str(directory / "policy.enc"),
@@ -1421,6 +1607,87 @@ class StubIntegrationEndpointRateTests(unittest.TestCase):
         finally:
             conn.close()
 
+class StubIntegrationPrefixCacheTests(DisposableServerTests):
+    def test_warm_reports_conflict_when_prefix_cache_is_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._server(tmp, overrides={"INFERFLUX_PREFIX_CACHE_CAPACITY": "0"}) as (port, _):
+                response, error = self._request(port, "POST", "/v1/admin/cache/warm",
+                                                {"tokens": [1, 2, 3], "block_table": [100]})
+                self.assertEqual(response.status, 409)
+                self.assertEqual(error["error"]["code"], "prefix_warm_declined")
+                result = subprocess.run(
+                    [INFERCTL_BIN, "admin", "cache", "--warm", "--tokens", "1,2,3",
+                     "--host", SERVER_HOST, "--port", str(port), "--api-key", "dev-key-123"],
+                    capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(json.loads(result.stdout)["error"]["code"], "prefix_warm_declined")
+                _, status = self._request(port, "GET", "/v1/admin/cache")
+                self.assertEqual(status["size"], 0)
+
+    def test_prefix_policy_yaml_and_zero_environment_overrides(self):
+        config = Path("config/server.yaml").read_text().replace(
+            "runtime:\n", "runtime:\n  prefix_cache_capacity: 17\n"
+            "  prefix_checkpoint_mib: 3\n  adaptive_prefix_retention: true\n", 1)
+        for env, capacity, mib, adaptive in (
+            ({}, 17, 3, True),
+            ({"INFERFLUX_PREFIX_CACHE_CAPACITY": "0"}, 0, 0, False),
+            ({"INFERFLUX_PREFIX_CHECKPOINT_MIB": "0",
+              "INFERFLUX_ADAPTIVE_PREFIX_RETENTION": "false"}, 17, 0, False),
+            ({"INFERFLUX_PREFIX_CACHE_CAPACITY": "24",
+              "INFERFLUX_PREFIX_CHECKPOINT_MIB": "8"}, 24, 8, True),
+        ):
+            with self.subTest(env=env), tempfile.TemporaryDirectory() as tmp:
+                with self._server(tmp, full_config=config, overrides=env) as (port, _):
+                    response, status = self._request(port, "GET", "/v1/admin/cache")
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(status["capacity"], capacity)
+                    policy = status["prefix_policy"]
+                    self.assertIs(policy["adaptive_prefix_retention"], adaptive)
+                    self.assertEqual(policy["checkpoint_budget_bytes"], mib * 1024 * 1024)
+                    for metric in ("checkpoint_bytes", "checkpoint_entries", "checkpoint_saves",
+                                   "checkpoint_restores", "skipped_donations"):
+                        self.assertEqual(policy[metric], 0)
+
+    def test_invalid_prefix_checkpoint_limits_rejected_before_serving(self):
+        for value in ("-1", "2MiB", str(1 << 44)):
+            for from_env in (False, True):
+                with self.subTest(value=value, from_env=from_env), tempfile.TemporaryDirectory() as tmp:
+                    config = "runtime: {prefix_checkpoint_mib: " + ("0" if from_env else value) + "}"
+                    env = {"INFERFLUX_PREFIX_CHECKPOINT_MIB": value} if from_env else {}
+                    with self._server(tmp, full_config=config, overrides=env,
+                                      expect_ready=False) as (_, proc):
+                        self.assertEqual(proc.wait(timeout=3), 1)
+
+    @unittest.skipIf(os.name == "nt", "executable test fixture uses a POSIX shebang")
+    def test_inferctl_serve_passes_prefix_options_without_editing_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "server.yaml"
+            config.write_text("runtime: {}\n")
+            fake = Path(tmp) / "inferfluxd"
+            fake.write_text("#!/bin/sh\n"
+                            'echo "$INFERFLUX_PREFIX_CACHE_CAPACITY $INFERFLUX_PREFIX_CHECKPOINT_MIB '
+                            '$INFERFLUX_ADAPTIVE_PREFIX_RETENTION"\n')
+            fake.chmod(0o700)
+            env = {key: val for key, val in os.environ.items() if not key.startswith("INFERFLUX_")}
+            # The foreground launcher must find only this disposable fixture.
+            env["PATH"] = tmp
+            env["INFERFLUX_PREFIX_CACHE_CAPACITY"] = "77"
+            cmd = [INFERCTL_BIN, "serve", "--config", str(config), "--prefix-cache-capacity", "18",
+                   "--prefix-checkpoint-mib", "4", "--adaptive-prefix-retention", "true"]
+            result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("18 4 true", result.stdout)
+            self.assertEqual(config.read_text(), "runtime: {}\n")
+            for flag, value in (("--prefix-cache-capacity", "-1"),
+                                ("--prefix-checkpoint-mib", str(1 << 44)),
+                                ("--adaptive-prefix-retention", "maybe")):
+                result = subprocess.run(cmd[:4] + [flag, value], env=env, capture_output=True,
+                                        text=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(flag, result.stderr)
+
+
+class StubIntegrationEndpointRateTests(DisposableServerTests):
     def test_exact_routes_share_generation_and_isolate_embeddings(self):
         with tempfile.TemporaryDirectory() as directory, self._server(directory) as (port, _):
             response, _ = self._request(port, "POST", "/v1/completions", {}, key="invalid")

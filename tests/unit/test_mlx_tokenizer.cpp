@@ -1,5 +1,6 @@
 #include <catch2/catch_amalgamated.hpp>
 
+#include "model/hf_tokenizer.h"
 #include "runtime/backends/mlx/mlx_tokenizer.h"
 
 #include <filesystem>
@@ -279,6 +280,57 @@ TEST_CASE("MlxTokenizer load Metaspace tokenizer", "[mlx_tokenizer]") {
   fs::remove_all(dir);
 }
 
+static void WriteSentencePieceTokenizer(const fs::path &dir) {
+  WriteMetaspaceTokenizer(dir);
+  WriteTokenizerConfig(dir);
+  const auto path = dir / "tokenizer.json";
+  auto data = nlohmann::json::parse(std::ifstream(path));
+  data["pre_tokenizer"] = nullptr;
+  data["normalizer"] = nlohmann::json::parse(R"({
+    "type":"Sequence","normalizers":[
+      {"type":"Prepend","prepend":"▁"},
+      {"type":"Replace","pattern":{"String":" "},"content":"▁"}]})");
+  data["model"]["byte_fallback"] = true;
+  data["model"]["vocab"]["<0x0A>"] = 22;
+  data["model"]["vocab"]["<0xC3>"] = 23;
+  data["model"]["vocab"]["<0xA9>"] = 24;
+  std::ofstream(path) << data.dump();
+}
+
+TEST_CASE("MLX generated pieces preserve word boundaries after a prompt",
+          "[mlx_tokenizer][mlx_generated_piece]") {
+  const auto dir = fs::temp_directory_path() / "ifx_tok_generated_piece";
+  WriteSentencePieceTokenizer(dir);
+  MlxTokenizer tok;
+  REQUIRE(tok.Load(dir));
+
+  // Only whole-sequence decoding removes the synthetic prefix. Each
+  // generated token continues the prompt, including the first sampled word.
+  CHECK(tok.Decode({16, 21}) == "hello world");
+  std::string text = "Prompt:";
+  for (int32_t id : {16, 21, 3, 11, 2})
+    text += tok.DecodeGeneratedPiece(id);
+  CHECK(text == "Prompt: hello world !");
+  fs::remove_all(dir);
+}
+
+TEST_CASE("HF tokenizer preserves SentencePiece normalization, byte fallback "
+          "and streamed word boundaries",
+          "[mlx_tokenizer][hf_normalizer]") {
+  const auto dir = fs::temp_directory_path() / "ifx_tok_normalizer";
+  WriteSentencePieceTokenizer(dir);
+  HFTokenizer tok;
+  REQUIRE(tok.Load(dir.string()));
+  CHECK(tok.Tokenize("hello world", false) == std::vector<int>{16, 21});
+  CHECK(tok.Tokenize(" hello", false) == std::vector<int>{3, 16});
+  CHECK(tok.Tokenize("hello</s>world", false) == std::vector<int>{16, 2, 21});
+  CHECK(tok.Tokenize("hello\né", false) == std::vector<int>{16, 22, 23, 24});
+  CHECK(tok.Detokenize({16, 21, 22, 23, 24}) == "hello world\né");
+  CHECK(tok.TokenToString(21) == " world");
+  CHECK(tok.TokenToString(22) == "\n");
+  fs::remove_all(dir);
+}
+
 TEST_CASE("MlxTokenizer Metaspace encode 'hello world' with BOS",
           "[mlx_tokenizer]") {
   const auto dir = fs::temp_directory_path() / "ifx_tok_meta_enc";
@@ -400,6 +452,25 @@ TEST_CASE("MlxTokenizer ByteLevel encode 'hello world' with BOS",
   REQUIRE(r.ids[1] == 14); // hello
   REQUIRE(r.ids[2] == 19); // Ġworld
 
+  fs::remove_all(dir);
+}
+
+TEST_CASE("HF tokenizer honors add_bos_token even with a model BOS ID",
+          "[mlx_tokenizer][hf_bos]") {
+  const auto dir = fs::temp_directory_path() / "ifx_tok_bos_config";
+  WriteByteLevelTokenizer(dir);
+  std::ofstream(dir / "config.json") << R"({"bos_token_id":1})";
+  std::ofstream(dir / "tokenizer_config.json")
+      << R"({"bos_token":null,"add_bos_token":false})";
+
+  HFTokenizer tok;
+  REQUIRE(tok.Load(dir.string()));
+  CHECK(tok.Tokenize("hello world") == std::vector<int>{14, 19});
+
+  WriteTokenizerConfig(dir);
+  REQUIRE(tok.Load(dir.string()));
+  CHECK(tok.Tokenize("hello world") == std::vector<int>{1, 14, 19});
+  CHECK(tok.Tokenize("hello world", false) == std::vector<int>{14, 19});
   fs::remove_all(dir);
 }
 

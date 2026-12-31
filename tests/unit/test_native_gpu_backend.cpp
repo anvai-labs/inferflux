@@ -146,6 +146,9 @@ public:
   }
 
   bool NativeIsReady() const override { return ready_; }
+  std::vector<int> NativeTokenize(const std::string &text) const override {
+    return tokenizer_->Tokenize(text);
+  }
   const ITokenizer *NativeGetTokenizer() const override { return tokenizer_; }
   int NativeVocabSize() const override {
     return tokenizer_ ? tokenizer_->VocabSize() : 0;
@@ -275,12 +278,14 @@ TEST_CASE("NativeGpuBackend Decode uses burst path for eligible greedy decode",
   greedy.temperature = 0.0f;
   backend.SetupSampler("", "root", greedy);
 
+  int generated = -1;
   const std::string output =
       backend.Decode(/*n_past=*/1, /*sequence_id=*/7, /*max_tokens=*/3, {}, {},
                      /*logprob_top_n=*/0, nullptr,
-                     /*first_token=*/10, {});
+                     /*first_token=*/10, {}, &generated);
 
   REQUIRE(output == "ABC");
+  REQUIRE(generated == 3);
   REQUIRE(runtime_raw->burst_calls() == 1);
   REQUIRE(runtime_raw->execute_calls() == 0);
 }
@@ -305,6 +310,7 @@ TEST_CASE(
   greedy.temperature = 0.0f;
   backend.SetupSampler("", "root", greedy);
 
+  int generated = -1;
   std::string streamed;
   const std::string output = backend.Decode(
       /*n_past=*/1, /*sequence_id=*/7, /*max_tokens=*/3,
@@ -313,12 +319,45 @@ TEST_CASE(
         streamed += chunk;
         return true;
       },
-      {}, /*logprob_top_n=*/0, nullptr, /*first_token=*/10, {});
+      {}, /*logprob_top_n=*/0, nullptr, /*first_token=*/10, {}, &generated);
 
   REQUIRE(output == "ABC");
+  REQUIRE(generated == 3);
   REQUIRE(streamed == "ABC");
   REQUIRE(runtime_raw->burst_calls() == 0);
   REQUIRE(runtime_raw->execute_calls() == 2);
+}
+
+TEST_CASE("Native direct usage includes trimmed tokens and excludes EOS",
+          "[native_gpu_backend][generation_usage]") {
+  test::ScopedEnvVar disable_parity("INFERFLUX_CUDA_DISABLE_PARITY_DELEGATE",
+                                    "1");
+  test::ScopedEnvVar burst_tokens("INFERFLUX_NATIVE_BURST_CHUNK_TOKENS", "0");
+  FakeTokenizer tokenizer;
+  auto runtime = std::make_unique<FakeNativeRuntime>(&tokenizer);
+  auto *raw = runtime.get();
+  TestNativeGpuBackend backend(std::move(runtime));
+  REQUIRE(backend.LoadModel("fake.gguf", {}));
+
+  int generated = -1;
+  raw->SetStandardTokens({10, 11, 12});
+  CHECK(backend.Generate("prompt", 5, {}, {}, 0, nullptr, {"B"}, &generated) ==
+        "A");
+  CHECK(generated == 2);
+
+  raw->SetStandardTokens({10, 2});
+  CHECK(backend.Generate("prompt", 5, {}, {}, 0, nullptr, {}, &generated) ==
+        "A");
+  CHECK(generated == 1);
+  raw->SetStandardTokens({2});
+  CHECK(backend.Generate("prompt", 5, {}, {}, 0, nullptr, {}, &generated)
+            .empty());
+  CHECK(generated == 0);
+
+  auto stop = [](const std::string &, const TokenLogprob *) { return false; };
+  CHECK(backend.Decode(1, 0, 5, stop, {}, 0, nullptr, 10, {}, &generated) ==
+        "A");
+  CHECK(generated == 1);
 }
 
 } // namespace

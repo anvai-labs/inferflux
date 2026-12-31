@@ -26,7 +26,7 @@ static inferflux::StartupAdvisorContext WellTunedCudaContext() {
   ctx.config.phase_overlap_enabled = true;
   ctx.config.max_batch_size = 16;
   ctx.config.max_batch_tokens = 4096;
-  ctx.config.kv_cpu_pages = 128;
+  ctx.config.kv_cpu_pages = 288;
   ctx.config.prefer_inferflux = true;
   ctx.config.tp_degree = 1;
 
@@ -146,4 +146,54 @@ TEST_CASE("Suppression env var disables all recommendations",
   REQUIRE(count == 0);
   // Clean up.
   portable_unsetenv("INFERFLUX_DISABLE_STARTUP_ADVISOR");
+}
+
+TEST_CASE("Slot planning honors known KV sizes and verified weight residency",
+          "[startup_advisor][kv_budget]") {
+  auto ctx = WellTunedCudaContext();
+  constexpr std::uint64_t mib = 1ULL << 20;
+  ctx.models.front().estimated_loaded_size_bytes = 1835 * mib;
+  ctx.config.max_parallel_sequences = 8;
+  ctx.config.n_ctx = 2048;
+  ctx.config.sequence_slot_bytes = 72 * mib;
+  const auto rec = inferflux::CalculateOptimalSlotAllocation(ctx);
+  REQUIRE(rec.valid);
+  REQUIRE(rec.per_slot_kv_bytes == 72 * mib);
+  REQUIRE(rec.model_size_bytes == 1835 * mib);
+  REQUIRE(rec.config_yaml_snippet.find(
+              "context_size: " +
+              std::to_string(2048 * rec.recommended_max_slots)) !=
+          std::string::npos);
+  REQUIRE(rec.total_kv_bytes ==
+          rec.per_slot_kv_bytes * rec.recommended_max_slots);
+}
+
+TEST_CASE("Slot sizing never forces a minimum larger than the memory budget",
+          "[startup_advisor][kv_budget]") {
+  auto ctx = WellTunedCudaContext();
+  ctx.config.sequence_slot_bytes = ctx.gpu.total_vram_bytes;
+  const auto rec = inferflux::CalculateOptimalSlotAllocation(ctx);
+  REQUIRE_FALSE(rec.valid);
+  REQUIRE(rec.recommended_max_slots == 0);
+}
+
+TEST_CASE("F16 KV estimates account for grouped query heads",
+          "[startup_advisor][kv_budget]") {
+  constexpr std::uint64_t mib = 1ULL << 20;
+  using inferflux::CalculatePerSlotKvSize;
+  REQUIRE(CalculatePerSlotKvSize(2048, 2048, 36, 16, 2, 2) == 72 * mib);
+  REQUIRE(CalculatePerSlotKvSize(2048, 2048, 22, 32, 2, 4) == 44 * mib);
+  REQUIRE(CalculatePerSlotKvSize(2048, 2048, 22, 32) == 352 * mib);
+  REQUIRE(CalculatePerSlotKvSize(2048, 2048, 36, 16, 2, 32) == 0);
+  REQUIRE(CalculatePerSlotKvSize(2048, 2049, 36, 16, 2, 2) == 0);
+  REQUIRE(CalculatePerSlotKvSize(2048, 2048, 36, 0, 2, 2) == 0);
+}
+
+TEST_CASE("Page advice follows the batch token budget even on a busy GPU",
+          "[startup_advisor][page_growth]") {
+  auto ctx = WellTunedCudaContext();
+  ctx.config.kv_cpu_pages = 64;
+  CHECK(inferflux::RunStartupAdvisor(ctx) == 1);
+  ctx.config.kv_cpu_pages = 1024;
+  CHECK(inferflux::RunStartupAdvisor(ctx) == 0);
 }

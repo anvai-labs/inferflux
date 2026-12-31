@@ -17,7 +17,7 @@ std::string Base64UrlEncode(const std::string &input) {
   static const char table[] =
       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   std::string out;
-  int val = 0;
+  unsigned int val = 0;
   int valb = -6;
   for (unsigned char c : input) {
     val = (val << 8) + c;

@@ -36,7 +36,7 @@ int Base64CharValue(unsigned char c) {
 std::vector<uint8_t> Base64Decode(const std::string &b64) {
   std::vector<uint8_t> out;
   out.reserve((b64.size() * 3) / 4 + 1);
-  int val = 0;
+  unsigned int val = 0;
   int valb = -8;
   for (unsigned char c : b64) {
     if (c == '=' || c == '\n' || c == '\r') {

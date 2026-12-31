@@ -7,8 +7,13 @@
 #include "server/metrics/metrics.h"
 #include <cctype>
 
+#include "runtime/backends/llama/llama_batch_order.h"
+#include "runtime/backends/llama/llama_context_config.h"
 #include "runtime/backends/llama/llama_device_placement.h"
 #include <llama.h>
+#ifdef INFERFLUX_HAS_MTMD
+#include <mtmd-helper.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -20,6 +25,7 @@
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -416,6 +422,7 @@ bool LlamaCppBackend::LoadModel(const std::filesystem::path &model_path,
     return false;
   }
 
+  ++checkpoint_epoch_;
   model_ =
       llama_model_load_from_file(model_path.string().c_str(), model_params);
   if (!model_) {
@@ -435,11 +442,7 @@ bool LlamaCppBackend::LoadModel(const std::filesystem::path &model_path,
 
   llama_context_params ctx_params = llama_context_default_params();
   ctx_params.n_ctx = config.ctx_size;
-  ctx_params.n_batch = config.batch_size;
-  // Pre-allocate logit output rows for all concurrent sequences so that
-  // BatchDecodeStep() can call llama_get_logits_ith(ctx, i) correctly.
-  ctx_params.n_seq_max =
-      static_cast<uint32_t>(std::max(config.max_parallel_sequences, 1));
+  ConfigureGenerationBatch(ctx_params, config);
 
   // Wire Flash Attention (§2.7): set llama.cpp context parameter directly.
   // LLAMA_FLASH_ATTN_TYPE_ENABLED lets llama.cpp choose FA on any supported
@@ -680,7 +683,9 @@ std::string LlamaCppBackend::Generate(
         &on_chunk,
     const std::function<bool()> &should_stop, int logprob_top_n,
     std::vector<TokenLogprob> *out_logprobs,
-    const std::vector<std::string> &stop_seqs) {
+    const std::vector<std::string> &stop_seqs, int *out_generated_tokens) {
+  if (out_generated_tokens)
+    *out_generated_tokens = 0;
   BackendStateLock lock(backend_state_mutex_);
   log::Debug("llama_backend",
              "Generate() called: prompt_len=" + std::to_string(prompt.size()) +
@@ -909,6 +914,8 @@ std::string LlamaCppBackend::Generate(
     llama_perf_context_reset(context_);
   }
 
+  if (out_generated_tokens)
+    *out_generated_tokens = generated_count;
   return output;
 }
 
@@ -947,6 +954,25 @@ bool LlamaCppBackend::LoadMmproj(const std::filesystem::path &mmproj_path) {
 #endif
 }
 
+#ifdef INFERFLUX_HAS_MTMD
+mtmd::bitmap DecodeImageBitmap(const mtmd_context *context,
+                               const DecodedImage &image) {
+  if (image.raw_bytes.empty())
+    return {};
+  const auto decoded = mtmd_helper_bitmap_init_from_buf(
+      context, image.raw_bytes.data(), image.raw_bytes.size(),
+      /*placeholder=*/false, mtmd_helper_init_opt_default());
+  // The generic decoder can also return a separately owned video context.
+  mtmd_helper::video_ptr video(decoded.video_ctx);
+  mtmd::bitmap bitmap(decoded.bitmap);
+  if (!bitmap.ptr || video || mtmd_bitmap_is_audio(bitmap.ptr.get()))
+    return {};
+  if (!image.image_id.empty())
+    bitmap.set_id(image.image_id.c_str());
+  return bitmap;
+}
+#endif
+
 std::string LlamaCppBackend::GenerateWithImages(
     const std::string &prompt, const std::vector<DecodedImage> &images,
     int max_tokens,
@@ -962,28 +988,22 @@ std::string LlamaCppBackend::GenerateWithImages(
   }
 
   // Build bitmap list from raw image bytes.
-  std::vector<mtmd_bitmap *> bitmaps;
-  bitmaps.reserve(images.size());
+  mtmd::bitmaps bitmaps;
+  bitmaps.entries.reserve(images.size());
   for (const auto &img : images) {
     if (img.raw_bytes.empty())
       continue;
-    auto *bmp = mtmd_helper_bitmap_init_from_buf(
-        mtmd_ctx_, img.raw_bytes.data(), img.raw_bytes.size());
-    if (!bmp) {
+    auto bitmap = DecodeImageBitmap(mtmd_ctx_, img);
+    if (!bitmap.ptr) {
       log::Error("llama_backend",
                  "failed to decode image bitmap; falling back to text-only");
-      for (auto *b : bitmaps)
-        mtmd_bitmap_free(b);
       return Generate(prompt, max_tokens, on_chunk, should_stop, 0, nullptr,
                       stop_seqs);
     }
-    if (!img.image_id.empty()) {
-      mtmd_bitmap_set_id(bmp, img.image_id.c_str());
-    }
-    bitmaps.push_back(bmp);
+    bitmaps.entries.push_back(std::move(bitmap));
   }
 
-  if (bitmaps.empty()) {
+  if (bitmaps.entries.empty()) {
     return Generate(prompt, max_tokens, on_chunk, should_stop, 0, nullptr,
                     stop_seqs);
   }
@@ -994,12 +1014,10 @@ std::string LlamaCppBackend::GenerateWithImages(
   input_text.text = prompt.c_str();
   input_text.add_special = true;
   input_text.parse_special = true;
-  const mtmd_bitmap **bitmap_ptr =
-      const_cast<const mtmd_bitmap **>(bitmaps.data());
-  int32_t rc =
-      mtmd_tokenize(mtmd_ctx_, chunks, &input_text, bitmap_ptr, bitmaps.size());
-  for (auto *b : bitmaps)
-    mtmd_bitmap_free(b);
+  const auto pointers = bitmaps.c_ptr();
+  int32_t rc = mtmd_tokenize(mtmd_ctx_, chunks, &input_text, pointers.data(),
+                             pointers.size());
+  bitmaps.entries.clear();
   if (rc != 0) {
     log::Error("llama_backend", "mtmd_tokenize failed (rc=" +
                                     std::to_string(rc) + "); falling back");
@@ -1008,11 +1026,14 @@ std::string LlamaCppBackend::GenerateWithImages(
                     stop_seqs);
   }
 
-  // Evaluate all chunks (text decode + image encode) through the model.
+  // As in Generate(), this request starts at position zero on sequence 0.
+  llama_memory_seq_rm(llama_get_memory(context_), 0, -1, -1);
   llama_pos n_past = 0;
-  int32_t n_batch = config_.batch_size;
-  rc = mtmd_helper_eval_chunks(mtmd_ctx_, context_, chunks, n_past, 0, n_batch,
-                               /*logits_last=*/true, &n_past);
+  const int32_t token_cap = static_cast<int32_t>(
+      EffectiveBatchTokenCap(context_, config_.batch_size));
+  rc =
+      mtmd_helper_eval_chunks(mtmd_ctx_, context_, chunks, n_past, 0, token_cap,
+                              /*logits_last=*/true, &n_past);
   mtmd_input_chunks_free(chunks);
   if (rc != 0) {
     log::Error("llama_backend", "mtmd_helper_eval_chunks failed (rc=" +
@@ -1020,9 +1041,8 @@ std::string LlamaCppBackend::GenerateWithImages(
     return {};
   }
 
-  // Decode loop: generate tokens starting from the updated n_past position.
-  int32_t batch_cap = std::max<int32_t>(config_.batch_size, max_tokens + 1);
-  llama_batch batch = llama_batch_init(batch_cap, 0, 1);
+  // The decode loop submits one token at a time after image prefill.
+  llama_batch batch = llama_batch_init(1, 0, 1);
 
   std::string output;
   int tokens_remaining = std::max(max_tokens, 1);
@@ -1122,6 +1142,50 @@ LlamaCppBackend::Prefill(const std::string &prompt, int sequence_id) {
   }
   llama_batch_free(batch);
   return result;
+}
+
+uint64_t LlamaCppBackend::PromptCheckpointEpoch() const {
+  BackendStateLock lock(backend_state_mutex_);
+  return checkpoint_epoch_;
+}
+
+bool LlamaCppBackend::RequiresPromptCheckpoint() const {
+  BackendStateLock lock(backend_state_mutex_);
+  return model_ &&
+         (llama_model_is_hybrid(model_) || llama_model_is_recurrent(model_));
+}
+
+bool LlamaCppBackend::SupportsInPlacePrefixReuse() const {
+  BackendStateLock lock(backend_state_mutex_);
+  // Sliding windows may already have discarded positions needed to replay.
+  return context_ && model_ && llama_model_n_swa(model_) == 0 &&
+         !RequiresPromptCheckpoint();
+}
+
+std::size_t LlamaCppBackend::PromptCheckpointSize(int sequence_id,
+                                                  int tokens) const {
+  BackendStateLock lock(backend_state_mutex_);
+  if (!context_ || tokens <= 0 ||
+      llama_memory_seq_pos_max(llama_get_memory(context_), sequence_id) !=
+          tokens - 1)
+    return 0;
+  return llama_state_seq_get_size(context_, sequence_id);
+}
+
+bool LlamaCppBackend::WritePromptCheckpoint(int sequence_id, uint8_t *data,
+                                            std::size_t size) {
+  BackendStateLock lock(backend_state_mutex_);
+  return context_ && data && size &&
+         llama_state_seq_get_data(context_, data, size, sequence_id) == size;
+}
+
+bool LlamaCppBackend::ReadPromptCheckpoint(int sequence_id, const uint8_t *data,
+                                           std::size_t size, int tokens) {
+  BackendStateLock lock(backend_state_mutex_);
+  return context_ && data && size && tokens > 0 &&
+         llama_state_seq_set_data(context_, data, size, sequence_id) == size &&
+         llama_memory_seq_pos_max(llama_get_memory(context_), sequence_id) ==
+             tokens - 1;
 }
 
 bool LlamaCppBackend::CopySequencePrefix(int src_seq, int dst_seq,
@@ -1227,7 +1291,9 @@ std::string LlamaCppBackend::Decode(
         &on_chunk,
     const std::function<bool()> &should_stop, int logprob_top_n,
     std::vector<TokenLogprob> *out_logprobs, int first_token,
-    const std::vector<std::string> &stop_seqs) {
+    const std::vector<std::string> &stop_seqs, int *out_generated_tokens) {
+  if (out_generated_tokens)
+    *out_generated_tokens = 0;
   BackendStateLock lock(backend_state_mutex_);
   if (!context_ || !vocab_ || n_past < 0) {
     return {};
@@ -1250,6 +1316,8 @@ std::string LlamaCppBackend::Decode(
           CollectLogprob(first_token, piece, logprob_top_n));
     }
     output += piece;
+    if (out_generated_tokens)
+      ++*out_generated_tokens;
     tokens_remaining--;
     std::string emit_ft;
     bool ft_stop = ApplyStop(piece, output, stop_seqs, &emit_ft);
@@ -1295,6 +1363,8 @@ std::string LlamaCppBackend::Decode(
       out_logprobs->push_back(CollectLogprob(token, piece, logprob_top_n));
     }
     output += piece;
+    if (out_generated_tokens)
+      ++*out_generated_tokens;
     std::string emit_piece;
     bool stop_triggered = ApplyStop(piece, output, stop_seqs, &emit_piece);
     if (on_chunk && !emit_piece.empty()) {
@@ -1357,6 +1427,10 @@ std::vector<LlamaCppBackend::BatchDecodeOutput>
 LlamaCppBackend::BatchDecodeStep(std::vector<BatchDecodeInput> &inputs) {
   BackendStateLock lock(backend_state_mutex_);
   if (!context_ || !vocab_ || inputs.empty()) {
+    return {};
+  }
+  if (inputs.size() > llama_n_seq_max(context_)) {
+    log::Error("llama_backend", "BatchDecodeStep: too many output rows");
     return {};
   }
   int n = static_cast<int>(inputs.size());
@@ -1495,7 +1569,7 @@ LlamaCppBackend::ExecuteUnifiedBatch(
   int requests_with_logits = 0;
   for (const auto &inp : inputs) {
     total_tokens += static_cast<int>(inp.tokens.size());
-    if (inp.request_logits) {
+    if (inp.request_logits && !inp.tokens.empty()) {
       requests_with_logits++;
     }
   }
@@ -1510,6 +1584,12 @@ LlamaCppBackend::ExecuteUnifiedBatch(
     return std::vector<UnifiedBatchOutput>(inputs.size());
   }
 
+  // llama.cpp asserts on output overflow. Reject it before touching the KV
+  // cache, independently of the (typically much larger) prompt token cap.
+  if (requests_with_logits > static_cast<int>(llama_n_seq_max(context_))) {
+    log::Error("llama_backend", "ExecuteUnifiedBatch: too many output rows");
+    return results;
+  }
   const int token_cap = EffectiveBatchTokenCap(context_, config_.batch_size);
   if (total_tokens > token_cap) {
     log::Error("llama_backend", "ExecuteUnifiedBatch: token batch exceeds cap "
@@ -1519,11 +1599,14 @@ LlamaCppBackend::ExecuteUnifiedBatch(
     return results;
   }
 
-  llama_batch batch = llama_batch_init(total_tokens, 0, 1);
+  const auto order = LlamaDecodeOrder(inputs);
   std::vector<int> logit_indices(inputs.size(), -1);
+  llama_batch batch = llama_batch_init(total_tokens, 0, 1);
   int token_offset = 0;
 
-  for (std::size_t i = 0; i < inputs.size(); ++i) {
+  // Only the physical rows move. Index logits and sample in request order.
+  for (std::size_t row = 0; row < inputs.size(); ++row) {
+    const auto i = order.empty() ? row : order[row];
     const auto &inp = inputs[i];
     if (inp.tokens.empty())
       continue;
@@ -1674,6 +1757,12 @@ bool LlamaCppBackend::TruncateSequence(int sequence_id, int keep_from) {
   if (keep_from <= 0) {
     llama_memory_seq_rm(mem, seq, -1, -1);
     return true;
+  }
+  if (SupportsInPlacePrefixReuse() &&
+      (llama_memory_seq_pos_min(mem, seq) != 0 ||
+       llama_memory_seq_pos_max(mem, seq) < keep_from - 1)) {
+    llama_memory_seq_rm(mem, seq, -1, -1);
+    return false;
   }
   if (llama_memory_seq_rm(mem, seq, static_cast<llama_pos>(keep_from),
                           static_cast<llama_pos>(-1))) {

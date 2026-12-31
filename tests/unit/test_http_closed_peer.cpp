@@ -10,6 +10,7 @@
 
 #ifndef _WIN32
 #include <csignal>
+#include <future>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -72,7 +73,7 @@ int ExerciseClosedPeer(bool tls, bool pending_signal) {
       sigismember(&current, SIGPIPE) != static_cast<int>(pending_signal)) {
     return 16;
   }
-  struct sigaction action{};
+  struct sigaction action {};
   if (sigaction(SIGPIPE, nullptr, &action) != 0 ||
       action.sa_handler != SIG_DFL) {
     return 17;
@@ -112,6 +113,44 @@ int ExerciseClosedPeer(bool tls, bool pending_signal) {
 }
 
 } // namespace
+TEST_CASE("HTTP shutdown wakes workers waiting on idle requests",
+          "[http_server][idle_shutdown]") {
+  using namespace std::chrono_literals;
+  const bool keep_alive = GENERATE(false, true);
+  int sockets[2];
+  REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+  MetricsRegistry metrics;
+  HttpServer server("127.0.0.1", 0, nullptr, nullptr, &metrics, nullptr,
+                    nullptr, nullptr, nullptr, nullptr, nullptr,
+                    HttpServer::TlsConfig{}, 1);
+  server.running_ = true;
+  server.client_queue_.push({sockets[0]});
+  if (keep_alive) {
+    const std::string request = "GET /healthz HTTP/1.1\r\nHost: local\r\n\r\n";
+    REQUIRE(::write(sockets[1], request.data(), request.size()) ==
+            static_cast<ssize_t>(request.size()));
+  }
+  server.workers_.emplace_back([&] { server.WorkerLoop(); });
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  bool reading = false;
+  while (!reading && std::chrono::steady_clock::now() < deadline) {
+    const auto text = metrics.RenderPrometheus();
+    reading =
+        text.find("inferflux_active_connections 1\n") != std::string::npos &&
+        (!keep_alive ||
+         text.find(
+             "inferflux_request_duration_ms_count{backend=\"cpu\"} 1\n") !=
+             std::string::npos);
+    if (!reading)
+      std::this_thread::sleep_for(1ms);
+  }
+  auto stop = std::async(std::launch::async, [&] { server.Stop(); });
+  const bool stopped = stop.wait_for(1s) == std::future_status::ready;
+  ::close(sockets[1]);
+  stop.get();
+  CHECK(reading);
+  CHECK(stopped);
+}
 
 TEST_CASE("HTTP closed peers return write failure without terminating server",
           "[http_server][closed_peer]") {

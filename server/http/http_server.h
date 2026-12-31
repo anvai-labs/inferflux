@@ -174,12 +174,20 @@ private:
         false}; // Set to true after successful non-streaming response
   };
 
+  class PendingRead;
   void AcceptLoop(Listener &listener);
   void HandleClient(ClientSession &session);
 
   struct AuthContext {
     std::string subject{"anonymous"};
     std::unordered_set<std::string> scopes;
+    bool is_oidc{false};
+
+    // An issuer can supply a subject equal to "anonymous" or to an existing
+    // "api-key:<hash>" identity. Keep audit and rate-limit identities intact.
+    std::string CacheSubject() const {
+      return is_oidc ? "oidc:" + subject : subject;
+    }
   };
 
   bool ResolveSubject(const std::string &header_blob, AuthContext *ctx) const;
@@ -244,6 +252,10 @@ private:
   std::vector<std::thread> workers_;
   std::queue<ClientSession> client_queue_;
   std::mutex queue_mutex_;
+  // Stop interrupts reads only. The owning worker still drains active
+  // responses and closes its descriptor after removing the registration.
+  std::unordered_set<int> pending_reads_;
+  bool stopping_reads_{false};
   std::condition_variable queue_cv_;
 
   void WorkerLoop();

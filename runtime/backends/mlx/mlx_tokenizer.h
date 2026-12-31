@@ -46,8 +46,14 @@ public:
 
   // Decode a vector of token IDs back to UTF-8 text.
   // Special tokens are omitted when skip_special=true (default).
-  std::string Decode(const std::vector<int32_t> &ids,
-                     bool skip_special = true) const;
+  std::string Decode(const std::vector<int32_t> &ids, bool skip_special = true,
+                     bool strip_prefix = true) const;
+
+  // A generated piece continues the prompt. Its leading space is a real
+  // word boundary, even when this is the first sampled token.
+  std::string DecodeGeneratedPiece(int32_t id) const {
+    return Decode({id}, /*skip_special=*/true, /*strip_prefix=*/false);
+  }
 
   int32_t BosId() const { return bos_id_; }
   int32_t EosId() const { return eos_id_; }
@@ -69,6 +75,11 @@ private:
   bool loaded_{false};
   PreTokenizerType pre_tok_{PreTokenizerType::Unknown};
   bool add_prefix_space_{true}; // Metaspace: prepend ▁ to first token
+
+  // SentencePiece BPE may specify Prepend + Replace in the normalizer
+  // instead of providing a Metaspace pre-tokenizer.
+  bool normalize_metaspace_{false};
+  bool byte_fallback_{false};
 
   // Vocabulary: both directions.
   std::unordered_map<std::string, int32_t> vocab_; // token string → id

@@ -22,36 +22,39 @@ flowchart LR
 
 ## Measured results
 
-All numbers are greedy decode throughput measured on the hardware listed,
-same model file and battery per comparison. Reproduce with the
-[multi-backend harness](benchmarks.md#multi-backend-harness-reference); methodology and
-run-to-run variance notes in [benchmarks](benchmarks.md).
+**At eight clients, the RTX 4000 Ada led on new 1,024-token prompts. The R9700 led on exact repeats with live reuse enabled.**
 
-### AMD Radeon AI PRO R9700 (gfx1201, 32 GB, ROCm 7.2) — Sep 13 2026
+We served the same Qwen2.5 3B Instruct Q4_K_M file to eight concurrent
+clients on one workstation, using InferFlux with llama.cpp v1.3.0.
+Each cell gives **aggregate output tokens/s** followed by **p95 response time in seconds**.
 
-Qwen2.5-3B Q4_K_M and four production-class models, 48×256-token battery,
-16 concurrent, vs a stock llama.cpp server built from the same pinned
-source:
+| Input per request | AMD R9700 | NVIDIA RTX 4000 Ada |
+| --- | ---: | ---: |
+| 40 tokens | 541.93 / 0.493 | 516.63 / 0.506 |
+| 256 tokens | 374.44 / 0.703 | 377.70 / 0.705 |
+| 1,024 tokens | 164.46 / 1.628 | 180.84 / 1.438 |
+| 1,024 tokens, exact repeat | 643.35 / 0.401 | 536.27 / 0.494 |
 
-| Model | Stock llama.cpp | InferFlux | Delta |
-|---|---:|---:|---|
-| Qwen2.5-3B Q4_K_M (dense) | 992 tok/s | 1067 tok/s | **+8%** |
-| LFM2.5-8B-A1B Q4_K_M (hybrid MoE) | 861 tok/s | 1089 tok/s | **+26%** |
-| gpt-oss-20b MXFP4 (MoE) | 598 tok/s | 710 tok/s | **+19%** |
-| Qwen3-30B-A3B Q4_K_M (MoE) | 498 tok/s | 750 tok/s | **+51%** |
-| Qwen3-14B Q4_K_M (dense) | 391 tok/s | 388 tok/s | parity |
+The first three rows disable reuse. The last row reuses 1,023 prompt
+tokens per request from live slots. Each setting covers 32 responses
+across two server starts with 32 generated tokens per response.
 
-Single-request streaming TTFT under the production config: ~170 ms.
+[See the 1, 4 and 8 client results](QWEN25_GPU_COMPARISON.md)
+for memory, standalone llama-server comparisons and reproduction steps.
+The [scheduler diagram](Architecture.md#prompt-state-under-slot-pressure)
+shows how InferFlux reuses completed slots.
 
-### NVIDIA RTX 4000 Ada (20 GB, CUDA 12.x) — Qwen2.5-3B Q4_K_M
+[Compare InferFlux, llama-server, Ollama and LM Studio](QWEN25_GPU_COMPARISON.md#ollama-and-lm-studio)
+with reuse enabled. On changing 1,024-token prompts at eight clients,
+InferFlux averaged 164.48 tokens/s on AMD and 176.75 on NVIDIA.
+Ollama averaged 127.91 and 137.99, respectively. LM Studio ran on
+Windows with CUDA and logged slow prompt-cache updates. Cache policies differ.
 
-Native first-party CUDA kernels vs the llama.cpp wrapper and local
-competitors: see [Competitive Positioning](COMPETITIVE_POSITIONING.md) for
-the full dated tables (native leads llama.cpp up to 1.56× at c=16 on the
-32×64-token workload; vLLM/SGLang retain a safetensors decode lead that is
-tracked as the open performance target).
+[Earlier multi-model comparisons](LOCAL_SERVING.md) include Ollama and
+native CUDA. See the [cache study](CACHE_BENCHMARK.md) for hybrid Qwen4
+checkpoints and the [archive](benchmarks.md) for earlier releases.
 
-## What the scheduler adds over a raw model server
+## Scheduling and operations
 
 - Continuous batching with priority/age, LPM, and throughput-balanced
   selection, chunked prefill, and wave-gathering admission
@@ -66,6 +69,7 @@ tracked as the open performance target).
 | Goal | Start here |
 |---|---|
 | Run it locally | [Quickstart](Quickstart.md) |
+| Reuse the dashboard from a C desktop app | [Desktop integration](DESKTOP_INTEGRATION.md) |
 | Serve on an AMD GPU | [ROCm on WSL2](ROCM_INSTALLATION_GUIDE_WSL.md) |
 | Configure everything | [Configuration Reference](CONFIG_REFERENCE.md) |
 | Understand the architecture | [Architecture](Architecture.md) |

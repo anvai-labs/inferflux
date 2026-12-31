@@ -41,7 +41,7 @@ enum class RopeType {
   kNeox = 2, // GGML_ROPE_TYPE_NEOX   — Falcon, Qwen, GPT-NeoX, etc.
 };
 
-/** Infer RoPE type from model architecture name (matches llama.cpp). */
+/** Infer RoPE for GGUF tensors after conversion by llama.cpp. */
 inline RopeType InferRopeType(const std::string &model_type) {
   // NEOX-style: split-half pairing
   if (model_type == "falcon" || model_type == "gptneox" ||
@@ -58,6 +58,14 @@ inline RopeType InferRopeType(const std::string &model_type) {
   }
   // NORM-style: consecutive pairing (default for LLaMA and most models)
   return RopeType::kNorm;
+}
+
+inline RopeType InferSafetensorsRopeType(const std::string &model_type) {
+  // HF Llama Q/K tensors pair the two halves of each head. Conversion
+  // to GGUF permutes those rows to put each rotated pair side by side.
+  if (model_type == "llama" || model_type == "LlamaForCausalLM")
+    return RopeType::kNeox;
+  return InferRopeType(model_type);
 }
 
 std::string DequantizedCachePolicyToString(DequantizedCachePolicy policy);

@@ -21,11 +21,16 @@
 #include <llama.h>
 
 #ifdef INFERFLUX_HAS_MTMD
-#include "tools/mtmd/mtmd-helper.h"
-#include "tools/mtmd/mtmd.h"
+#include <mtmd.h>
 #endif
 
 namespace inferflux {
+
+#ifdef INFERFLUX_HAS_MTMD
+// Decode a still image and retain ownership until the prompt is tokenized.
+mtmd::bitmap DecodeImageBitmap(const mtmd_context *context,
+                               const DecodedImage &image);
+#endif
 
 // True when sampling is exactly argmax over the raw logits row: temperature
 // <= 0 with nothing that mutates logits (penalties, logit_bias). top_k /
@@ -115,8 +120,17 @@ public:
              &on_chunk = {},
          const std::function<bool()> &should_stop = {}, int logprob_top_n = 0,
          std::vector<TokenLogprob> *out_logprobs = nullptr,
-         int first_token = -1,
-         const std::vector<std::string> &stop_seqs = {}) override;
+         int first_token = -1, const std::vector<std::string> &stop_seqs = {},
+         int *out_generated_tokens = nullptr) override;
+  uint64_t PromptCheckpointEpoch() const;
+  virtual bool RequiresPromptCheckpoint() const;
+  virtual bool SupportsInPlacePrefixReuse() const;
+  // Check the prompt boundary and size before allocating any host payload.
+  virtual std::size_t PromptCheckpointSize(int sequence_id, int tokens) const;
+  virtual bool WritePromptCheckpoint(int sequence_id, uint8_t *data,
+                                     std::size_t size);
+  virtual bool ReadPromptCheckpoint(int sequence_id, const uint8_t *data,
+                                    std::size_t size, int tokens);
   bool CopySequencePrefix(int src_seq, int dst_seq, int n_tokens) override;
   bool TruncateSequence(int sequence_id, int keep_from) override;
   PrefillResult PrefillPartial(const std::string &prompt, int sequence_id,
@@ -133,7 +147,8 @@ public:
                &on_chunk = {},
            const std::function<bool()> &should_stop = {}, int logprob_top_n = 0,
            std::vector<TokenLogprob> *out_logprobs = nullptr,
-           const std::vector<std::string> &stop_seqs = {}) override;
+           const std::vector<std::string> &stop_seqs = {},
+           int *out_generated_tokens = nullptr) override;
   void SetupSampler(const std::string &grammar, const std::string &root,
                     const SamplingParams &sp) override;
   void TeardownSampler() override;
@@ -233,6 +248,7 @@ private:
   TokenLogprob CollectLogprob(int token_id, const std::string &token_str,
                               int top_n) const;
 
+  uint64_t checkpoint_epoch_{0};
   llama_model *model_{nullptr};
   llama_context *context_{nullptr};
   const struct llama_vocab *vocab_{nullptr};

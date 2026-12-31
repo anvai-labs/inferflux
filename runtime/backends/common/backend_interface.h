@@ -133,13 +133,18 @@ public:
     return {};
   }
 
+  // When supplied, report the number of tokens consumed from this call's
+  // generation budget, including the decode seed but excluding EOS. Stop
+  // trimming and re-tokenizing text can change its length. Callers initialize
+  // the count to -1 for backends that cannot provide it. Never retain it.
   virtual std::string
   Decode(int n_past, int sequence_id, int max_tokens,
          const std::function<bool(const std::string &, const TokenLogprob *)>
              &on_chunk = {},
          const std::function<bool()> &should_stop = {}, int logprob_top_n = 0,
          std::vector<TokenLogprob> *out_logprobs = nullptr,
-         int first_token = -1, const std::vector<std::string> &stop_seqs = {}) {
+         int first_token = -1, const std::vector<std::string> &stop_seqs = {},
+         int *out_generated_tokens = nullptr) {
     (void)n_past;
     (void)sequence_id;
     (void)max_tokens;
@@ -149,6 +154,7 @@ public:
     (void)out_logprobs;
     (void)first_token;
     (void)stop_seqs;
+    (void)out_generated_tokens;
     return {};
   }
 
@@ -158,7 +164,8 @@ public:
                &on_chunk = {},
            const std::function<bool()> &should_stop = {}, int logprob_top_n = 0,
            std::vector<TokenLogprob> *out_logprobs = nullptr,
-           const std::vector<std::string> &stop_seqs = {}) {
+           const std::vector<std::string> &stop_seqs = {},
+           int *out_generated_tokens = nullptr) {
     (void)prompt;
     (void)max_tokens;
     (void)on_chunk;
@@ -166,6 +173,7 @@ public:
     (void)logprob_top_n;
     (void)out_logprobs;
     (void)stop_seqs;
+    (void)out_generated_tokens;
     return {};
   }
 

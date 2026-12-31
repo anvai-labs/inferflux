@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <shared_mutex>
@@ -23,6 +24,8 @@ struct RadixNode {
   std::vector<int> block_table;
   // The sequence_id where these blocks were originally computed (§P1b).
   int sequence_id{-1};
+  uint64_t sequence_generation{0};
+  std::string subject;
   // The backend that owns the sequence_id.
   std::weak_ptr<BackendInterface> backend;
 
@@ -65,15 +68,28 @@ public:
   // matched_tokens is the usable donor extent on a hit, or the tokenized
   // common-prefix length on a miss (including partial edge matches).
   bool Lookup(const std::vector<int> &tokens, BackendInterface *backend,
-              RadixLookupResult *result);
+              RadixLookupResult *result, const std::string &subject = {});
 
-  // Insert a sequence of tokens and its corresponding block_table. Returns
-  // false when nothing was inserted (zero capacity, empty tokens, or empty
-  // block_table) — callers must then release the sequence slot normally
-  // instead of treating it as radix-owned.
+  // A real sequence requires a nonempty block table. On rejection, the
+  // caller must release its slot normally. Administrative inserts (negative
+  // sequence IDs) require only tokens, own no pages and cannot displace live
+  // donations.
   bool Insert(const std::vector<int> &tokens,
               const std::vector<int> &block_table, int sequence_id,
-              const std::shared_ptr<BackendInterface> &backend);
+              const std::shared_ptr<BackendInterface> &backend,
+              uint64_t sequence_generation = 0,
+              const std::string &subject = {});
+
+  // Revalidate a lookup under the write lock. On success the caller owns
+  // the donor's block references and its KV. The callback must claim the
+  // supplied slot generation without re-entering this cache.
+  bool TransferExact(const std::vector<int> &tokens, BackendInterface *backend,
+                     int sequence_id, const std::vector<int> &blocks,
+                     const std::function<bool(uint64_t)> &claim,
+                     const std::string &subject = {});
+
+  // A legacy full generation writes sequence zero without acquiring a lease.
+  void EvictSequence(BackendInterface *backend, int sequence_id);
 
   std::size_t Capacity() const { return capacity_; }
   bool ReuseEnabled() const { return capacity_ > 0 && max_sequences_ > 0; }
@@ -82,9 +98,8 @@ public:
   RadixPrefixMemorySnapshot MemorySnapshot() const;
 
 private:
-  // Walk tree following tokens; return (deepest node reached, tokens matched).
-  std::pair<RadixNode *, std::size_t>
-  FindLongestPrefix(const std::vector<int> &tokens) const;
+  void DetachSequenceLocked(RadixNode *node);
+  void EvictSequenceLocked(RadixNode *node);
 
   struct SplitEdgeSpec {
     int first_token{0};

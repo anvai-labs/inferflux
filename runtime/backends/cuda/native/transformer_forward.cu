@@ -1556,8 +1556,7 @@ bool LlamaForwardTyped<T>::Initialize(
   max_seq_len_ = config.max_position_embeddings;
   rope_freq_base_ = config.rope_freq_base;
   rms_norm_eps_ = config.rms_norm_eps;
-  rope_type_ =
-      static_cast<int>(runtime::cuda::native::InferRopeType(config.model_type));
+  rope_type_ = static_cast<int>(config.rope_type);
 
   if (max_seq_len_ > 4096) {
     max_seq_len_ = 4096;

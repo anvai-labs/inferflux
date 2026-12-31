@@ -31,8 +31,8 @@ public:
              &on_chunk = {},
          const std::function<bool()> &should_stop = {}, int logprob_top_n = 0,
          std::vector<TokenLogprob> *out_logprobs = nullptr,
-         int first_token = -1,
-         const std::vector<std::string> &stop_seqs = {}) override;
+         int first_token = -1, const std::vector<std::string> &stop_seqs = {},
+         int *out_generated_tokens = nullptr) override;
 
   // Release KV cache slots for the given sequence_id.
   void FreeSequence(int sequence_id) override;
@@ -51,7 +51,8 @@ public:
                &on_chunk = {},
            const std::function<bool()> &should_stop = {}, int logprob_top_n = 0,
            std::vector<TokenLogprob> *out_logprobs = nullptr,
-           const std::vector<std::string> &stop_seqs = {}) override;
+           const std::vector<std::string> &stop_seqs = {},
+           int *out_generated_tokens = nullptr) override;
 
   void SetupSampler(const std::string &grammar, const std::string &root,
                     const SamplingParams &sp) override;

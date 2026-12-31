@@ -1,7 +1,11 @@
 # InferFlux Tech Debt and Competitive Roadmap
 
+See the [Qwen2.5 GPU comparison](QWEN25_GPU_COMPARISON.md) for the latest
+measurements and the [December comparison](LOCAL_SERVING.md) for the
+historical Ollama results. The review below covers September work.
+
 **Snapshot date:** September 7, 2026
-**Current overall grade:** B+
+**September overall grade:** B+
 
 ```
 Grade trajectory:  B- (Mar 31) → B+ (Apr 9) → B (Apr 14) → B (Apr 15)
@@ -28,9 +32,9 @@ Open: width-1 decode tail during closed-loop EOS stagger (workload-
 
 | Dimension | Grade | Evidence |
 |---|---|---|
-| Vision and product coherence | A- | Server-first, dual-CUDA strategy; native path now leads llama.cpp at high concurrency on full precision (c=16: 1.56x, 2 runs) |
+| Vision and product coherence | A- | On September 4, native CUDA delivered 1.56× the throughput of the InferFlux `llama_cpp_cuda` provider at 16 clients on Qwen2.5-3B GGUF |
 | Capabilities | A- | Streaming, embeddings, logprobs, chat templates shared across formats, decode CUDA graphs + relay with kill switches, GGUF metadata API |
-| Scalability and economy | B+ | Safetensors 3.16x scaling (c=1→c=16, 2-run avg); decode graphs remove launch storms; memory footprint ~2.3x less than vLLM's pre-allocation |
+| Scalability and economy | B+ | On September 7, native CUDA safetensors throughput grew from 47.7 tok/s at one client to 338.2 at 16 clients (7.09×, two-run means) |
 | Resource efficiency | A- | Memory-overhead campaign (Sep): GGUF overhead root-caused and fixed (-1.6 GB measured, #108/#109/#110); scratch aliasing, FlashDecode splits, KV budget tuning; known residuals tracked (#111-#113) |
 | Design and implementation | A- | ProjectionCtx single-sources the projection dispatch chain for both model formats; falsification-driven perf campaign; 525 CPU tests |
 | TDD and CI maturity | B+ | 525 CPU tests (2833 assertions), parity gates per refactor stage, isolation probe, engagement counters for perf changes |
@@ -42,19 +46,18 @@ The authoritative numbers now live in [benchmarks](benchmarks.md) and
 [COMPETITIVE_POSITIONING](COMPETITIVE_POSITIONING.md); this section keeps
 only the state summary and deltas.
 
-- **Safetensors (RTX 4000 Ada, Sep 7):** the decode gap to vLLM/SGLang
-  narrowed to 1.52-2.00x at c=16 (was 2.37-2.70x on Sep 4-6) while serving
-  at 2.3-2.4x less GPU memory. Root-cause decomposition (batch-width
-  collapse ~2.3x, GEMM roofline ~parity, sync overheads) lives in
-  [benchmarks](benchmarks.md) (nsys decomposition section).
-- **GGUF (RTX 4000 Ada, Sep 7):** `inferflux_cuda` leads the wrapper 1.44x
-  at c=16 on the same harness; GGUF memory overhead vs llama.cpp is
-  +1,392 MB (was +3,006 MB pre-campaign).
+- On **RTX 4000 Ada with safetensors** (Sep 7), vLLM and SGLang reached
+  2.00× and 1.52× the native CUDA throughput at 16 clients. Peak GPU usage
+  was about 20.1 GB for vLLM, 18.2–20.1 GB for SGLang and 8.3–8.7 GB for
+  native CUDA. These figures include KV reservations. See the
+  [Nsight Systems profile](benchmarks.md) for the earlier decode analysis.
+- On **RTX 4000 Ada with GGUF** (Sep 7), `inferflux_cuda` delivered 1.44×
+  the throughput of the InferFlux `llama_cpp_cuda` provider at 16 clients.
+  The reported memory difference fell from 3,006 MB to 1,392 MB.
 - **ROCm (R9700, Sep 13):** the "dropped out of WSL passthrough" note and
   the ~17-36 tok/s spot readings below were a misrouted-CPU-backend
-  artifact, not device throughput. The restored-device sweep shows the
-  wrapper meets or beats stock llama.cpp on every tested architecture
-  (dense parity to +51% MoE; 11,054/11,054 backend ops) — see
+  artifact, not device throughput. The September sweep measured 388 vs 391 tok/s
+  on Qwen3-14B and higher throughput for InferFlux on four other models. See
   [benchmarks](benchmarks.md) §ROCm and [COMPETITIVE_POSITIONING](COMPETITIVE_POSITIONING.md) §R.
 
 ## 3) Debt Register
@@ -64,7 +67,7 @@ only the state summary and deltas.
 | ~~P0~~ | ~~Chat template stub~~ | **FIXED** | Strategy-based renderer, now shared via `model/chat_template_renderer` for GGUF and HF tokenizers |
 | ~~P0~~ | ~~Missing repetition penalty~~ | **FIXED** | CUDA kernel + per-sequence tracking + 1.15x greedy default |
 | ~~P0~~ | ~~KV cache corruption on reuse~~ | **FIXED** | ClearSequenceAsync before prefill when n_past==0 |
-| ~~P0~~ | ~~Safetensors tokenizer: garbled output + runaway generation~~ | **FIXED (Sep)** | ByteLevel BPE decode (Sequence-wrapped pre-tokenizer), chat template, EOS from config.json fallback; concurrent determinism verified |
+| ~~P0~~ | ~~Safetensors tokenizer: garbled output + runaway generation~~ | **FIXED (Sep)** | ByteLevel BPE decode, chat template and EOS fallback from config.json. The September 5 run recorded the same total token count at every client count. |
 | ~~P1~~ | ~~Decode relay fingerprint provably inert~~ | **FIXED (Sep)** | Contract matched to DeviceTokenRelayKernel; engagement counter `inferflux_scheduler_decode_relay_replays_total`; kill switch `INFERFLUX_DISABLE_DECODE_RELAY` |
 | ~~P2~~ | ~~Decode CUDA graphs on safetensors path~~ | **DONE (Sep)** | Per-width LRU graph set (+17%); kill switch `INFERFLUX_DISABLE_CUDA_GRAPH` |
 | P1 | GGUF multi-variant decode numerics | Documented, benign | Concurrent GGUF loads produce 2-3 coherent output variants (decode-composition-dependent kernel selection). Present with relay/graphs on and off. Investigate only on user report |
@@ -78,7 +81,7 @@ only the state summary and deltas.
 
 ## 4) Performance Campaign Record (Sep 2026)
 
-Full record with falsifications: `docs/design/SAFETENSORS_DECODE_PERFORMANCE_PLAN.md`.
+The [benchmark analysis](benchmarks.md) summarizes the September profiling work.
 
 | Lever | Result |
 |---|---|
@@ -100,7 +103,7 @@ must be proven via counters or kernel traces, not inferred.
 
 | # | Work item | Impact |
 |---|---|---|
-| 0 | Close the stock `llama-server` gap at c>=8 (+26-31% over `inferflux_cuda` on the burst battery, same 3.0 GB — see positioning §0b) | New top target: the campaign's llama.cpp rows measure the wrapper; stock llama-server with deliberate slot/context sizing is the honest throughput ceiling to chase |
+| 0 | Investigate the September 8 burst results at eight and 16 clients | At 16 clients, standalone llama-server averaged 664.4 tok/s, the tuned InferFlux `llama_cpp_cuda` provider 590.8 and native CUDA 506.6. The two llama.cpp paths peaked at 3.0 GB and native CUDA at 5.4 GB. See [the comparison](COMPETITIVE_POSITIONING.md). |
 | 1 | Width-tail refill policy (admit waiting prefills into running cohorts during EOS-staggered tails) | Last moderate lever: +25-40% at c=16 if width-1 fraction drops below 10% — mechanism identified, falsification record shows naive caps fail; needs cohort-refill design |
 | 2 | Re-measure GGUF path on the current build | The Apr GGUF snapshot predates CUDA graphs, relay, cublasLt — all now apply to GGUF too |
 | ~~3~~ | ~~GGUF memory-overhead investigation~~ | **DONE** — root cause + fixes landed (#107/#108/#109/#110); follow-ups #111-#113 |

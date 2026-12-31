@@ -148,6 +148,7 @@ void FinalizeFairnessSlice(InferenceRequest *req, InferenceResult *out, int gen,
   }
   req->fairness.service_tokens += gen;
   req->fairness.total_completion_tokens += gen;
+  out->finish_reason_length = !out->no_backend && req->ReachedTokenLimit();
 
   bool exhausted = slice_active && gen >= decode_limit;
   const int remaining_after_slice =
@@ -305,7 +306,7 @@ bool BurstStepEligible(
 class SamplerScope {
 public:
   SamplerScope(const InferenceRequest &req,
-               const std::shared_ptr<LlamaCppBackend> &backend)
+               const std::shared_ptr<BackendInterface> &backend)
       : backend_(backend ? backend.get() : nullptr) {
     if (!backend_)
       return;
@@ -317,7 +318,7 @@ public:
 
   // Alternate constructor for unified batch phased execution where grammar and
   // sampling params are provided directly (not via InferenceRequest).
-  SamplerScope(LlamaCppBackend *backend, const std::string &grammar,
+  SamplerScope(BackendInterface *backend, const std::string &grammar,
                const std::string &root, const SamplingParams &sp)
       : backend_(backend) {
     if (!backend_)
@@ -336,7 +337,7 @@ public:
   }
 
 private:
-  LlamaCppBackend *backend_{nullptr};
+  BackendInterface *backend_{nullptr};
   bool active_{false};
 };
 
@@ -453,16 +454,37 @@ BatchExecutor::BatchExecutor(
     SimpleTokenizer *tokenizer, std::shared_ptr<CPUDeviceContext> device,
     std::shared_ptr<PagedKVCache> cache, std::shared_ptr<ModelRouter> router,
     std::shared_ptr<SpeculativeDecoder> speculative_decoder,
-    UnifiedBatchTuning tuning, MetricsRegistry *metrics)
+    UnifiedBatchTuning tuning, MetricsRegistry *metrics,
+    std::shared_ptr<RadixPrefixCache> prefix_cache,
+    scheduler::SequenceSlotManager *slots)
     : tokenizer_(tokenizer), device_(std::move(device)),
       cache_(std::move(cache)), router_(std::move(router)),
       speculative_decoder_(std::move(speculative_decoder)),
       tuning_(NormalizeUnifiedBatchTuning(tuning)),
-      metrics_(metrics ? *metrics : GlobalMetrics()) {}
+      metrics_(metrics ? *metrics : GlobalMetrics()),
+      prefix_cache_(std::move(prefix_cache)), slots_(slots) {}
 
 std::vector<InferenceResult> BatchExecutor::ExecuteBatch(
     const RequestBatch &batch,
     const std::vector<std::shared_ptr<LlamaCppBackend>> &backend_overrides) {
+  std::vector<InferenceResult> results(batch.requests.size());
+  ExecuteBatch(batch, backend_overrides,
+               [&](std::size_t i, InferenceResult result) {
+                 results[i] = std::move(result);
+               });
+  return results;
+}
+
+bool BatchExecutor::CanRefill(const InferenceRequest &req) {
+  return !req.embedding_request && HasValidUnifiedPhasedState(req) &&
+         !req.response_format.constraint.has_grammar &&
+         !req.response_format.has_format;
+}
+
+void BatchExecutor::ExecuteBatch(
+    const RequestBatch &batch,
+    const std::vector<std::shared_ptr<LlamaCppBackend>> &backend_overrides,
+    const ResultSink &deliver, const RefillPolicy *refill) {
   // Keep the existing per-backend execution path, but run independent verified
   // devices concurrently within an admitted batch. One task per device keeps
   // same-device models serialized; no process visibility settings are changed.
@@ -477,12 +499,13 @@ std::vector<InferenceResult> BatchExecutor::ExecuteBatch(
   for (size_t i = 0; all_placed && i < batch.requests.size(); ++i) {
     auto backend =
         i < backend_overrides.size() ? backend_overrides[i] : nullptr;
-    if (!backend && !batch.requests[i]->embedding_backend)
-      backend = ResolveBackend(batch.requests[i]->model, nullptr);
-    const auto placement_backend =
-        batch.requests[i]->embedding_backend
-            ? batch.requests[i]->embedding_backend
-            : std::static_pointer_cast<BackendInterface>(backend);
+    auto placement_backend = batch.requests[i]->direct_backend;
+    if (!placement_backend) {
+      placement_backend =
+          backend ? backend : ResolveBackend(batch.requests[i]->model, nullptr);
+      if (!backend)
+        backend = std::dynamic_pointer_cast<LlamaCppBackend>(placement_backend);
+    }
     const auto placement =
         placement_backend ? placement_backend->Placement() : DevicePlacement{};
     if (!placement_backend || placement.state != "verified_weights" ||
@@ -498,7 +521,10 @@ std::vector<InferenceResult> BatchExecutor::ExecuteBatch(
   }
   if (all_placed && device_batches.size() > 1) {
     std::vector<std::future<std::vector<InferenceResult>>> tasks;
-    for (auto &[device, group] : device_batches) {
+    for (const auto &entry : device_batches) {
+      // C++17 lambdas cannot capture structured bindings.
+      const auto &device = entry.first;
+      const auto &group = entry.second;
       tasks.push_back(std::async(std::launch::async, [this, group, device] {
         const auto started = std::chrono::steady_clock::now();
         struct Diagnostic {
@@ -527,7 +553,23 @@ std::vector<InferenceResult> BatchExecutor::ExecuteBatch(
                         .dump());
         }};
         try {
-          return ExecuteBatch(group.batch, group.backends);
+          auto results = ExecuteBatch(group.batch, group.backends);
+          // Cross-device delivery is deferred until all groups join. A full
+          // generation in this group may have overwritten sequence zero
+          // after phased decode but before the scheduler receives its row.
+          for (size_t i = 0; i < group.batch.requests.size(); ++i) {
+            auto *row = group.batch.requests[i];
+            if (row->sequence_id != 0 || !row->cache_prefill_complete)
+              continue;
+            for (size_t j = 0; j < group.batch.requests.size(); ++j) {
+              const auto &path = group.batch.requests[j]->cache_execution_path;
+              if (!results[j].sequence_overloaded &&
+                  group.backends[j] == group.backends[i] &&
+                  (path == "full_generate" || path == "full_generate_images"))
+                row->cache_prefill_complete = false;
+            }
+          }
+          return results;
         } catch (const std::exception &) {
           std::vector<InferenceResult> failed(group.batch.requests.size());
           for (size_t i = 0; i < failed.size(); ++i) {
@@ -546,17 +588,19 @@ std::vector<InferenceResult> BatchExecutor::ExecuteBatch(
         }
       }));
     }
-    std::vector<InferenceResult> results(batch.requests.size());
+    // Keep asynchronous device tasks isolated from scheduler-owned state.
+    // Join all of them before releasing any leases on the caller's thread.
+    for (auto &task : tasks)
+      task.wait();
     size_t task = 0;
     for (const auto &[device, group] : device_batches) {
       auto responses = tasks[task++].get();
       for (size_t j = 0; j < group.indices.size(); ++j)
-        results[group.indices[j]] = std::move(responses[j]);
+        deliver(group.indices[j], std::move(responses[j]));
     }
-    return results;
+    return;
   }
   std::size_t n = batch.requests.size();
-  std::vector<InferenceResult> results(n);
   std::vector<bool> handled(n, false);
   double total_prefill_ms = 0.0;
   double total_decode_ms = 0.0;
@@ -578,12 +622,12 @@ std::vector<InferenceResult> BatchExecutor::ExecuteBatch(
   for (std::size_t i = 0; i < n; ++i) {
     auto *req = batch.requests[i];
     auto be = (i < backend_overrides.size()) ? backend_overrides[i] : nullptr;
-    if (!be && !req->embedding_request) {
-      be = ResolveBackend(req->model, nullptr);
-    }
-    if (!req->embedding_request && HasValidUnifiedPhasedState(*req) &&
-        !req->response_format.constraint.has_grammar &&
-        !req->response_format.has_format && be && be->IsReady()) {
+    if (!CanRefill(*req) || req->direct_backend)
+      continue;
+    if (!be)
+      be = std::dynamic_pointer_cast<LlamaCppBackend>(
+          ResolveBackend(req->model, nullptr));
+    if (be && be->IsReady()) {
       auto *key = be.get();
       auto it = group_index_by_backend.find(key);
       if (it == group_index_by_backend.end()) {
@@ -595,6 +639,15 @@ std::vector<InferenceResult> BatchExecutor::ExecuteBatch(
     }
   }
 
+  if (refill && eligible_groups.size() == 1 &&
+      eligible_groups.front().indices.size() == n) {
+    auto rows = batch.requests;
+    const double elapsed = ExecuteUnifiedBatchPhased(
+        rows, eligible_groups.front().backend, deliver, refill);
+    metrics_.RecordDecodeDuration(elapsed);
+    return;
+  }
+
   for (const auto &group : eligible_groups) {
     std::vector<InferenceRequest *> eligible_reqs;
     eligible_reqs.reserve(group.indices.size());
@@ -603,12 +656,13 @@ std::vector<InferenceResult> BatchExecutor::ExecuteBatch(
     }
     // Use the unified execution path (§P1b) to interleave prefill and decode
     // tokens.
-    auto outcomes = ExecuteUnifiedBatchPhased(eligible_reqs, group.backend);
-    for (std::size_t j = 0; j < group.indices.size(); ++j) {
-      results[group.indices[j]] = std::move(outcomes[j].result);
-      total_decode_ms += outcomes[j].decode_ms;
-      handled[group.indices[j]] = true;
-    }
+    total_decode_ms +=
+        ExecuteUnifiedBatchPhased(eligible_reqs, group.backend,
+                                  [&](std::size_t j, InferenceResult result) {
+                                    const auto index = group.indices[j];
+                                    handled[index] = true;
+                                    deliver(index, std::move(result));
+                                  });
   }
 
   // Process remaining requests individually (non-eligible).
@@ -621,7 +675,7 @@ std::vector<InferenceResult> BatchExecutor::ExecuteBatch(
       backend_override = backend_overrides[i];
     }
     auto outcome = ExecuteRequest(*request, backend_override);
-    results[i] = std::move(outcome.result);
+    deliver(i, std::move(outcome.result));
     total_prefill_ms += outcome.prefill_ms;
     total_decode_ms += outcome.decode_ms;
   }
@@ -632,7 +686,6 @@ std::vector<InferenceResult> BatchExecutor::ExecuteBatch(
   if (total_decode_ms > 0) {
     metrics_.RecordDecodeDuration(total_decode_ms);
   }
-  return results;
 }
 
 BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
@@ -652,8 +705,10 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
   }
 
   std::string resolved_model = inference.resolved_model;
-  auto backend = std::move(backend_override);
-  if (!backend && !inference.embedding_backend) {
+  std::shared_ptr<BackendInterface> backend = inference.direct_backend;
+  if (!backend)
+    backend = std::move(backend_override);
+  if (!backend) {
     backend = ResolveBackend(inference.model, &resolved_model);
     inference.resolved_model = resolved_model;
   }
@@ -664,12 +719,8 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
 
   bool backend_ready = backend && backend->IsReady();
   if (inference.embedding_request) {
-    const auto embed_backend =
-        inference.embedding_backend
-            ? inference.embedding_backend
-            : std::static_pointer_cast<BackendInterface>(backend);
     try {
-      if (!embed_backend || !embed_backend->IsReady() ||
+      if (!backend || !backend->IsReady() ||
           inference.embedding_offset >= inference.embedding_inputs.size()) {
         throw std::runtime_error("embedding backend unavailable");
       }
@@ -679,7 +730,7 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
       std::vector<std::string> inputs(inference.embedding_inputs.begin() +
                                           inference.embedding_offset,
                                       inference.embedding_inputs.begin() + end);
-      response.embeddings = embed_backend->EmbedBatch(inputs);
+      response.embeddings = backend->EmbedBatch(inputs);
       if (response.embeddings.size() != inputs.size() ||
           std::any_of(response.embeddings.begin(), response.embeddings.end(),
                       [](const auto &value) { return value.empty(); })) {
@@ -687,7 +738,7 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
       }
       response.prompt_tokens = 0;
       for (const auto &input : inputs) {
-        response.prompt_tokens += embed_backend->EmbeddingTokenCount(input);
+        response.prompt_tokens += backend->EmbeddingTokenCount(input);
       }
     } catch (const std::exception &error) {
       response.no_backend = true;
@@ -755,13 +806,59 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
     outcome.prefill_ms = prefill_timer.ElapsedMs();
   }
 
-  int kv_page = -1;
-  if (cache_) {
-    try {
-      kv_page = cache_->ReservePage();
-      if (kv_page >= 0) {
-        inference.block_table = {kv_page};
+  // Image generation is a llama.cpp extension, outside BackendInterface.
+  // Validate it before reserving a page or configuring the sampler.
+  std::shared_ptr<LlamaCppBackend> vision;
+  if (inference.has_images && backend_ready && backend->SupportsVision()) {
+    vision = std::dynamic_pointer_cast<LlamaCppBackend>(backend);
+    if (!vision) {
+      response.no_backend = true;
+      response.completion = "Image generation unavailable for this backend";
+      return outcome;
+    }
+  }
+
+  // Generate clears sequence zero. A yielded row or a retained session
+  // can still own it after the other rows in this batch have returned.
+  struct FallbackLease {
+    scheduler::SequenceSlotManager *slots;
+    const BackendInterface *owner{nullptr};
+    ~FallbackLease() {
+      if (owner)
+        slots->EndStandalone(owner);
+    }
+  } fallback{slots_};
+  if (backend_ready &&
+      (inference.n_past < 0 || inference.sequence_id < 0 ||
+       (speculative_decoder_ && speculative_decoder_->Enabled()))) {
+    if (prefix_cache_)
+      prefix_cache_->EvictSequence(backend.get(), 0);
+    if (slots_ && inference.sequence_id != 0 &&
+        dynamic_cast<LlamaCppBackend *>(backend.get())) {
+      if (!slots_->TryBeginStandalone(backend.get())) {
+        inference.phase = RequestPhase::kAborted;
+        response.no_backend = true;
+        response.sequence_overloaded = true;
+        response.completion = "sequence_overloaded";
+        return outcome;
       }
+      fallback.owner = backend.get();
+    }
+  }
+
+  // A prefilled row owns its prompt pages until the scheduler retires it.
+  // Only full generation without an existing table needs a temporary page.
+  struct ScratchPage {
+    PagedKVCache *cache;
+    int id{-1};
+    ~ScratchPage() {
+      if (id >= 0)
+        cache->ReleasePage(id);
+    }
+  } scratch{cache_.get()};
+  if (cache_ && inference.block_table.empty()) {
+    try {
+      scratch.id = cache_->ReservePage();
     } catch (const std::exception &ex) {
       log::Error("batch_executor",
                  std::string("KV cache reserve failed: ") + ex.what());
@@ -771,6 +868,7 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
   // Decode phase: token generation (speculative or direct).
   inference.phase = RequestPhase::kDecode;
   ExecutionTimer decode_timer;
+  int generated_tokens = -1;
 
   SamplerScope sampler_scope(inference, backend);
 
@@ -831,25 +929,25 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
         // decode only.  Pass first_token so Decode() starts from the
         // pre-sampled token rather than re-sampling from a potentially stale
         // logit buffer.
-        text =
-            backend->Decode(inference.n_past, inference.sequence_id,
-                            decode_limit, chunk_cb, should_stop, logprob_top_n,
-                            lp_out, inference.first_token, inference.stop);
-      } else if (inference.has_images && backend->SupportsVision()) {
+        text = backend->Decode(inference.n_past, inference.sequence_id,
+                               decode_limit, chunk_cb, should_stop,
+                               logprob_top_n, lp_out, inference.first_token,
+                               inference.stop, &generated_tokens);
+      } else if (vision) {
         inference.cache_execution_path = "full_generate_images";
         metrics_.RecordCacheExecutionPath(inference.cache_execution_path);
         inference.cache_reused_tokens = 0;
         inference.cache_prefill_complete = false;
-        text = backend->GenerateWithImages(inference.prompt, inference.images,
-                                           decode_limit, chunk_cb, should_stop,
-                                           inference.stop);
+        text = vision->GenerateWithImages(inference.prompt, inference.images,
+                                          decode_limit, chunk_cb, should_stop,
+                                          inference.stop);
       } else {
         inference.cache_execution_path = "full_generate";
         inference.cache_reused_tokens = 0;
         inference.cache_prefill_complete = false;
         text = backend->Generate(inference.prompt, decode_limit, chunk_cb,
                                  should_stop, logprob_top_n, lp_out,
-                                 inference.stop);
+                                 inference.stop, &generated_tokens);
       }
       // Record GGML-native perf counters (P1b).
       {
@@ -887,7 +985,11 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
   outcome.decode_ms = decode_timer.ElapsedMs();
 
   if (backend_ready && !backend_empty_generation) {
-    response.completion_tokens = backend->TokenCount(response.completion);
+    // A decoded string can re-encode to fewer or more token IDs. Use the
+    // request-local generation count for both usage and scheduler budgets.
+    response.completion_tokens = generated_tokens >= 0
+                                     ? generated_tokens
+                                     : backend->TokenCount(response.completion);
   } else {
     if (IsBackendEmptyResponse(response.completion)) {
       response.completion_tokens = 0;
@@ -897,15 +999,6 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
       response.completion_tokens = static_cast<int>(completion_tokens.size());
       inference.output_tokens = std::move(completion_tokens);
     }
-  }
-  // finish_reason="length" when the full max_tokens budget is exhausted.
-  // inference.fairness.total_completion_tokens holds prior-slice counts; adding
-  // this slice's count gives the running total.  Fairness mid-slice yields will
-  // not trigger this because their partial total stays below max_tokens.
-  if (!response.no_backend && inference.max_tokens > 0 &&
-      inference.fairness.total_completion_tokens + response.completion_tokens >=
-          inference.max_tokens) {
-    response.finish_reason_length = true;
   }
   // Advance n_past so the next fairness slice continues from the right KV
   // position.
@@ -928,6 +1021,8 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
   }
   inference.fairness.service_tokens += response.completion_tokens;
   inference.fairness.total_completion_tokens += response.completion_tokens;
+  response.finish_reason_length =
+      !response.no_backend && inference.ReachedTokenLimit();
   bool fairness_active = slice_limit > 0 && slice_resumable;
   bool exhausted_slice =
       fairness_active && response.completion_tokens >= decode_limit;
@@ -967,18 +1062,14 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
         inference.output_tokens.clear();
         inference.phase = RequestPhase::kFinished;
         inference.fairness.yielded = false;
-        if (cache_ && kv_page >= 0) {
-          cache_->ReleaseBlocks(inference.block_table);
-          kv_page = -1;
-          inference.block_table.clear();
-        }
         MarkFirstTokenIfUnset(inference);
         return outcome;
       }
       response.completion = json({{"output", response.completion}}).dump();
     }
     auto retokens = tokenizer_->Encode(response.completion);
-    response.completion_tokens = static_cast<int>(retokens.size());
+    if (generated_tokens < 0)
+      response.completion_tokens = static_cast<int>(retokens.size());
     inference.output_tokens = std::move(retokens);
   }
 
@@ -995,10 +1086,6 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
   if (inference.output_tokens.empty() &&
       !IsNonAccumulatingCompletion(response.completion)) {
     inference.output_tokens = tokenizer_->Encode(response.completion);
-  }
-  if (cache_ && kv_page >= 0) {
-    cache_->ReleaseBlocks(inference.block_table);
-    inference.block_table.clear();
   }
 
   MarkFirstTokenIfUnset(inference);
@@ -1150,15 +1237,19 @@ BatchExecutor::ExecuteBatchDecodePhased(
   return outcomes;
 }
 
-std::vector<BatchExecutor::ExecutionOutcome>
-BatchExecutor::ExecuteUnifiedBatchPhased(
+double BatchExecutor::ExecuteUnifiedBatchPhased(
     std::vector<InferenceRequest *> &eligible,
-    std::shared_ptr<LlamaCppBackend> backend) {
-  std::size_t n = eligible.size();
-  std::vector<ExecutionOutcome> outcomes(n);
+    std::shared_ptr<LlamaCppBackend> backend, const ResultSink &deliver,
+    const RefillPolicy *refill) {
+  const std::size_t initial = eligible.size();
+  const std::size_t n = refill ? std::max(initial, refill->width) : initial;
+  eligible.resize(n, nullptr);
+  std::vector<InferenceResult> results(n);
 
   struct ReqState {
     bool active{true};
+    bool delivered{true};
+    int steps{0};
     int tokens_generated{0};
     int non_emitting_steps{0};
     int max_non_emitting_steps{32};
@@ -1171,10 +1262,14 @@ BatchExecutor::ExecuteUnifiedBatchPhased(
 
   ExecutionTimer exec_timer;
   std::size_t decode_step_loops = 0;
+  std::size_t mixed_refill_steps = 0;
 
-  for (std::size_t i = 0; i < n; ++i) {
+  auto initialize = [&](std::size_t i) {
+    states[i] = {};
+    states[i].delivered = false;
+    results[i] = {};
     auto *req = eligible[i];
-    auto &out = outcomes[i].result;
+    auto &out = results[i];
     const FairnessSlicePlan plan =
         PlanFairnessSlice(req, &out, tuning_.decode_burst_tokens);
     states[i].decode_limit = plan.decode_limit;
@@ -1227,9 +1322,38 @@ BatchExecutor::ExecuteUnifiedBatchPhased(
       states[i].active = false;
       out.completion = "[batch state error]";
     }
-  }
+  };
+  for (std::size_t i = 0; i < initial; ++i)
+    initialize(i);
 
-  int loop_count = 0;
+  // The scheduler may return the sequence to the cache or release it in
+  // deliver(). Never access a delivered row again, even on the error path.
+  auto finish = [&](std::size_t i) {
+    states[i].active = false;
+    states[i].delivered = true;
+    auto *req = eligible[i];
+    auto &out = results[i];
+    int gen = states[i].tokens_generated;
+    if (gen == 0 && out.completion.empty()) {
+      out.completion = std::string(kBackendEmptyResponseText);
+      metrics_.RecordEmptyGeneration();
+    }
+    out.completion_tokens = gen;
+
+    FinalizeFairnessSlice(req, &out, gen, states[i].slice_active,
+                          states[i].decode_limit, states[i].current_token,
+                          &metrics_);
+    LogUnifiedAssemblyState("finalize", *req, std::string_view{},
+                            out.completion, -1, gen, req->n_past, false,
+                            states[i].active);
+    MarkFirstTokenIfUnset(*req);
+    eligible[i] = nullptr;
+    deliver(i, std::move(out));
+  };
+
+  double admission_ms = 0;
+  double backend_ms = 0;
+  int decode_steps_since_refill = 0;
 
   // Pre-allocate batch input vectors outside the decode loop to avoid
   // per-token heap allocations (~1ms savings per token on tight loops).
@@ -1244,29 +1368,56 @@ BatchExecutor::ExecuteUnifiedBatchPhased(
   active_idx.reserve(n);
 
   while (true) {
-    if (++loop_count > 10000) {
-      log::Error("batch_executor", "DEADLOCK GUARD: ExecuteUnifiedBatchPhased "
-                                   "exceeded 10000 iterations");
-      break;
-    }
-
     batch_inputs.clear();
     active_idx.clear();
 
     int active_prefill_reqs = 0;
     int active_decode_reqs = 0;
     for (std::size_t i = 0; i < n; ++i) {
-      if (!states[i].active) {
+      if (states[i].delivered)
         continue;
-      }
       auto *req = eligible[i];
-      if (req->cancellation_flag && req->cancellation_flag->load()) {
+      // A rolling group can live longer than any single generation.
+      if (++states[i].steps > 10000) {
+        log::Error("batch_executor", "Unified row exceeded 10000 iterations");
+        states[i].active = false;
+      }
+      if (!states[i].active ||
+          (!states[i].in_prefill &&
+           states[i].tokens_generated >= states[i].decode_limit) ||
+          (req->cancellation_flag && req->cancellation_flag->load())) {
+        finish(i);
         continue;
       }
       if (states[i].in_prefill) {
         active_prefill_reqs++;
-      } else if (states[i].tokens_generated < states[i].decode_limit) {
+      } else {
         active_decode_reqs++;
+      }
+    }
+
+    // Refill only between backend calls, after completed leases have been
+    // released. Let an empty group return to normal queue accumulation.
+    if (refill && active_decode_reqs > 0 && active_prefill_reqs == 0 &&
+        static_cast<std::size_t>(active_decode_reqs) < n &&
+        decode_steps_since_refill >= refill->min_decode_steps) {
+      ExecutionTimer admission;
+      // A missed queue lock or an empty queue leaves the next step eligible.
+      if (refill->admit(eligible))
+        decode_steps_since_refill = 0;
+      admission_ms += admission.ElapsedMs();
+      for (std::size_t i = 0; i < n; ++i) {
+        if (!states[i].delivered || !eligible[i])
+          continue;
+        initialize(i);
+        if (!states[i].active ||
+            states[i].tokens_generated >= states[i].decode_limit) {
+          finish(i);
+        } else if (states[i].in_prefill) {
+          ++active_prefill_reqs;
+        } else {
+          ++active_decode_reqs;
+        }
       }
     }
 
@@ -1277,7 +1428,7 @@ BatchExecutor::ExecuteUnifiedBatchPhased(
                                active_prefill_reqs, tuning_);
 
     for (std::size_t i = 0; i < n; ++i) {
-      if (!states[i].active)
+      if (states[i].delivered || !states[i].active)
         continue;
       auto *req = eligible[i];
       if (req->cancellation_flag && req->cancellation_flag->load()) {
@@ -1321,9 +1472,19 @@ BatchExecutor::ExecuteUnifiedBatchPhased(
 
     if (active_idx.empty())
       break;
-    ++decode_step_loops;
+    const bool mixed =
+        refill && !backend->SupportsAsyncUnifiedBatch() &&
+        std::any_of(active_idx.begin(), active_idx.end(),
+                    [&](auto i) { return states[i].in_prefill; }) &&
+        std::any_of(active_idx.begin(), active_idx.end(),
+                    [&](auto i) { return !states[i].in_prefill; });
+    if (mixed)
+      ++mixed_refill_steps;
+    else
+      ++decode_step_loops;
 
     step.clear();
+    ExecutionTimer backend_timer;
     bool step_ok = true;
     if (backend->SupportsAsyncUnifiedBatch()) {
       step_ok = RunAsyncUnifiedLanes(
@@ -1338,12 +1499,18 @@ BatchExecutor::ExecuteUnifiedBatchPhased(
       step_ok = !step.empty();
     }
 
-    if (!step_ok || step.empty()) {
-      // Backend returned nothing for active inputs — fail them to avoid loop.
+    backend_ms += backend_timer.ElapsedMs();
+    if (!step_ok || step.size() != active_idx.size()) {
+      // Do not index a partial batch of responses.
       for (auto idx : active_idx)
         states[idx].active = false;
       break;
     }
+    // A mixed call counts once if it advanced a decode. Prefill-only calls
+    // earn no credit, and unused opportunities never accumulate into a burst.
+    if (refill && active_decode_reqs > 0 &&
+        decode_steps_since_refill < refill->min_decode_steps)
+      ++decode_steps_since_refill;
 
     for (std::size_t j = 0; j < active_idx.size(); ++j) {
       std::size_t i = active_idx[j];
@@ -1385,7 +1552,7 @@ BatchExecutor::ExecuteUnifiedBatchPhased(
           if (IsVisibleGeneratedPiece(piece)) {
             states[i].tokens_generated++;
             stop_hit = AppendGeneratedPiece(
-                req, piece, &outcomes[i].result.completion, &metrics_,
+                req, piece, &results[i].completion, &metrics_,
                 res.has_step_logprob ? &res.step_logprob : nullptr);
 
             if (stop_hit) {
@@ -1399,7 +1566,7 @@ BatchExecutor::ExecuteUnifiedBatchPhased(
                 "unified prefill stopped after too many non-emitting tokens");
           }
           LogUnifiedAssemblyState("prefill_emit", *req, piece,
-                                  outcomes[i].result.completion, res.token,
+                                  results[i].completion, res.token,
                                   states[i].tokens_generated, req->n_past,
                                   stop_hit, states[i].active);
         }
@@ -1420,7 +1587,7 @@ BatchExecutor::ExecuteUnifiedBatchPhased(
         if (IsVisibleGeneratedPiece(piece)) {
           states[i].tokens_generated++;
           stop_hit = AppendGeneratedPiece(
-              req, piece, &outcomes[i].result.completion, &metrics_,
+              req, piece, &results[i].completion, &metrics_,
               res.has_step_logprob ? &res.step_logprob : nullptr);
           if (req->cancellation_flag && req->cancellation_flag->load()) {
             states[i].active = false;
@@ -1437,40 +1604,27 @@ BatchExecutor::ExecuteUnifiedBatchPhased(
               "unified decode stopped after too many non-emitting tokens");
         }
         LogUnifiedAssemblyState("decode_emit", *req, piece,
-                                outcomes[i].result.completion, res.token,
+                                results[i].completion, res.token,
                                 states[i].tokens_generated, req->n_past,
                                 stop_hit, states[i].active);
       }
     }
   }
 
-  double total_ms = exec_timer.ElapsedMs();
-
+  // Also drain rows stopped by the loop guard or a failed backend step.
   for (std::size_t i = 0; i < n; ++i) {
-    auto *req = eligible[i];
-    auto &out = outcomes[i].result;
-    int gen = states[i].tokens_generated;
-    if (gen == 0 && out.completion.empty()) {
-      out.completion = std::string(kBackendEmptyResponseText);
-      metrics_.RecordEmptyGeneration();
-    }
-    out.completion_tokens = gen;
-    outcomes[i].decode_ms = total_ms / static_cast<double>(n);
-
-    FinalizeFairnessSlice(req, &out, gen, states[i].slice_active,
-                          states[i].decode_limit, states[i].current_token,
-                          &metrics_);
-    LogUnifiedAssemblyState("finalize", *req, std::string_view{},
-                            out.completion, -1, gen, req->n_past, false,
-                            states[i].active);
-    MarkFirstTokenIfUnset(*req);
+    if (!states[i].delivered)
+      finish(i);
   }
-
   metrics_.RecordDecodeStepLoops("unified_phased", decode_step_loops);
-  return outcomes;
+  metrics_.RecordDecodeStepLoops("mixed_refill", mixed_refill_steps);
+  const double decode_ms = exec_timer.ElapsedMs() - admission_ms;
+  metrics_.RecordPhasedTime(backend_ms, admission_ms,
+                            std::max(0.0, decode_ms - backend_ms));
+  return decode_ms;
 }
 
-std::shared_ptr<LlamaCppBackend>
+std::shared_ptr<BackendInterface>
 BatchExecutor::ResolveBackend(const std::string &requested_model,
                               std::string *resolved_id) {
   if (!router_) {
@@ -1483,8 +1637,7 @@ BatchExecutor::ResolveBackend(const std::string &requested_model,
   if (resolved_id) {
     *resolved_id = info->id;
   }
-  return std::static_pointer_cast<LlamaCppBackend>(
-      router_->GetBackend(info->id));
+  return router_->GetBackend(info->id);
 }
 
 void BatchExecutor::ExecuteUnifiedBatchStep(

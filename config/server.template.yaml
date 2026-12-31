@@ -138,15 +138,12 @@ runtime:
 
   # Paged KV cache configuration
   paged_kv:
-    cpu_pages: 256                  # Rule 5: Increase for large VRAM (256-512 for 3B on GPU)
+    cpu_pages: 256                  # Initial host pages, fixed without max_cpu_pages
+    # max_cpu_pages: 1024           # Uncomment for bounded growth
     eviction: lru                   # Cache eviction: lru or clock
 
-    # Recommended cpu_pages by model size:
-    # - 1B-3B models (GPU): 128-256
-    # - 7B models (GPU): 256-512
-    # - 13B-14B models (GPU): 512-1024
-    # - 30B+ models (GPU): 1024-2048
-    # - CPU inference: 4096-8192
+    # Budget ceil(rendered prompt tokens / 16) + 1 per cold request.
+    # Eight 1024-token prompts need 520 pages before retained prefixes.
 
 # ============================================================================
 # 8 STARTUP ADVISOR RULES SUMMARY
@@ -169,8 +166,8 @@ runtime:
 #   Fix: Set cuda.phase_overlap.enabled: true
 #
 # Rule 5: KV cache pages
-#   Trigger: Large VRAM, low cpu_pages count
-#   Fix: Increase runtime.paged_kv.cpu_pages
+#   Trigger: Host page budget below full batch prompt demand
+#   Fix: Adjust runtime.paged_kv.max_cpu_pages for the workload
 #
 # Rule 6: Tensor parallelism
 #   Trigger: Multi-GPU, TP=1, large model

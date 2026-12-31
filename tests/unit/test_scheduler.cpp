@@ -2,6 +2,7 @@
 
 #include "runtime/backends/llama/llama_cpp_backend.h"
 #include "runtime/disaggregated/kv_channel.h"
+#include "runtime/execution/batch_executor.h"
 #include "runtime/prefix_cache/radix_prefix_cache.h"
 #include "scheduler/fairness_controller.h"
 #include "scheduler/request_requeue.h"
@@ -10,6 +11,7 @@
 #include "server/metrics/metrics.h"
 #include "support/scheduler_test_access.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -126,12 +128,13 @@ public:
     return out;
   }
 
-  std::string Decode(int, int, int,
-                     const std::function<bool(const std::string &,
-                                              const TokenLogprob *)> &on_chunk,
-                     const std::function<bool()> &, int,
-                     std::vector<TokenLogprob> *out_logprobs, int,
-                     const std::vector<std::string> &) override {
+  std::string
+  Decode(int, int, int,
+         const std::function<bool(const std::string &, const TokenLogprob *)>
+             &on_chunk,
+         const std::function<bool()> &, int,
+         std::vector<TokenLogprob> *out_logprobs, int,
+         const std::vector<std::string> &, int * = nullptr) override {
     if (out_logprobs) {
       TokenLogprob lp;
       lp.token = output_;
@@ -150,7 +153,7 @@ public:
                &on_chunk,
            const std::function<bool()> &, int,
            std::vector<TokenLogprob> *out_logprobs,
-           const std::vector<std::string> &) override {
+           const std::vector<std::string> &, int * = nullptr) override {
     if (out_logprobs) {
       TokenLogprob lp;
       lp.token = output_;
@@ -351,7 +354,7 @@ public:
       const std::string &prompt, int,
       const std::function<bool(const std::string &, const TokenLogprob *)> &,
       const std::function<bool()> &, int, std::vector<TokenLogprob> *,
-      const std::vector<std::string> &) override {
+      const std::vector<std::string> &, int * = nullptr) override {
     seen_prompts_.push_back(prompt);
     if (next_output_ >= outputs_.size()) {
       return {};
@@ -1921,9 +1924,10 @@ TEST_CASE("Scheduler keeps non-split backends on local decode lane",
   REQUIRE(ReadDisaggTicketStageTotal("enqueued") - enqueued_before == 0);
 }
 
-TEST_CASE("Scheduler skips KV blob serialize/hydrate for process-local native "
-          "split handoff",
-          "[scheduler][distributed]") {
+TEST_CASE("Split handoff releases source and destination leases",
+          "[scheduler][distributed][cache_ownership]") {
+  const bool local = GENERATE(false, true);
+  CAPTURE(local);
   SimpleTokenizer tokenizer;
   auto device = std::make_shared<CPUDeviceContext>();
   auto cache = std::make_shared<PagedKVCache>(
@@ -1938,7 +1942,7 @@ TEST_CASE("Scheduler skips KV blob serialize/hydrate for process-local native "
   REQUIRE(router->RegisterModel(info, backend));
   REQUIRE(router->SetDefaultModel(info.id));
 
-  auto transport = std::make_shared<CapturingKVTransport>(true);
+  auto transport = std::make_shared<CapturingKVTransport>(local);
   DisaggregatedConfig disagg_config;
   disagg_config.decode_pool_size = 1;
   disagg_config.kv_transport = transport;
@@ -1947,6 +1951,7 @@ TEST_CASE("Scheduler skips KV blob serialize/hydrate for process-local native "
   Scheduler scheduler(tokenizer, device, cache, router, nullptr, nullptr,
                       FairnessConfig{}, disagg_config);
 
+  const auto initial_slots = scheduler.SlotManager()->GetFreeSlotCount();
   InferenceRequest req;
   req.model = info.id;
   req.prompt = "process local split handoff test";
@@ -1959,9 +1964,11 @@ TEST_CASE("Scheduler skips KV blob serialize/hydrate for process-local native "
   const auto packets = transport->Snapshot();
   REQUIRE_FALSE(packets.empty());
   REQUIRE(packets.front().sequence_id >= 0);
-  REQUIRE(packets.front().kv_blob.empty());
-  REQUIRE(backend->SerializeCalls() == 0);
-  REQUIRE(backend->HydrateCalls() == 0);
+  REQUIRE(packets.front().kv_blob.empty() == local);
+  REQUIRE(backend->SerializeCalls() == (local ? 0 : 1));
+  REQUIRE(backend->HydrateCalls() == (local ? 0 : 1));
+  CHECK(scheduler.SlotManager()->GetFreeSlotCount() == initial_slots);
+  CHECK(cache->NumFreeBlocks() == 16);
 }
 
 TEST_CASE("Scheduler advances distributed KV ticket to committed on dequeue",
@@ -2507,26 +2514,37 @@ TEST_CASE("Scheduler lpm policy prioritizes prefix-affinity request",
 
   Scheduler::Config cfg;
   cfg.max_batch_size = 1;
-  cfg.min_batch_size = 2;
-  cfg.batch_accumulation_ms = 20;
   cfg.batch_policy = SchedulerBatchPolicy::kLpmPriority;
 
   Scheduler scheduler(tokenizer, device, cache, router, nullptr, prefix_cache,
                       FairnessConfig{}, DisaggregatedConfig{},
                       ModelSelectionOptions{}, cfg);
 
-  InferenceRequest cold_req;
-  cold_req.model = cold_info.id;
-  cold_req.prompt = "cold request prompt";
-  cold_req.max_tokens = 2;
-
-  InferenceRequest hot_req;
-  hot_req.model = hot_info.id;
-  hot_req.prompt = hot_prompt;
-  hot_req.max_tokens = 2;
-
-  auto cold_future = scheduler.Generate(std::move(cold_req));
-  auto hot_future = scheduler.Generate(std::move(hot_req));
+  // Both candidates must be visible at the same selection boundary. A
+  // one-slot worker is free to dispatch immediately after Generate().
+  SchedulerTestAccess access(scheduler);
+  auto candidate = [&](const std::string &model, const std::string &prompt,
+                       int sequence) {
+    auto pending = SchedulerTestAccess::MakePendingRequest();
+    auto &req = pending->inference;
+    req.id = pending->sequence = sequence;
+    req.model = model;
+    req.prompt = prompt;
+    req.prompt_tokens = tokenizer.Encode(prompt);
+    req.max_tokens = req.fairness.remaining_decode_tokens = 2;
+    req.enqueue_time = pending->enqueue_time = std::chrono::steady_clock::now();
+    return pending;
+  };
+  auto cold = candidate(cold_info.id, "cold request prompt", 1);
+  auto hot = candidate(hot_info.id, hot_prompt, 2);
+  auto cold_future = cold->promise.get_future();
+  auto hot_future = hot->promise.get_future();
+  {
+    std::lock_guard<std::mutex> lock(access.queue_mutex());
+    access.pending_prefill().push_back(cold);
+    access.pending_prefill().push_back(hot);
+  }
+  access.notify_prefill();
 
   auto cold_resp = cold_future.get();
   auto hot_resp = hot_future.get();
@@ -2560,6 +2578,7 @@ TEST_CASE("Scheduler rejects requests exceeding the KV context budget",
 
   Scheduler::Config config;
   config.metrics = &metrics;
+  config.session_handles.enabled = true;
   Scheduler scheduler(tokenizer, device, cache, router,
                       /*speculative_decoder=*/nullptr,
                       /*prefix_cache=*/nullptr, /*fairness_config=*/{},
@@ -2568,12 +2587,22 @@ TEST_CASE("Scheduler rejects requests exceeding the KV context budget",
                       config);
 
   InferenceRequest req;
+  req.session_id = "retry";
   req.prompt = "hello";
   req.max_tokens = 1 << 20;
   auto resp = scheduler.Generate(std::move(req)).get();
 
   REQUIRE(resp.no_backend);
   REQUIRE(resp.completion.find("context_overflow") != std::string::npos);
+
+  // A rejected request must leave the session available for a smaller retry.
+  const auto slots = scheduler.SlotManager()->GetFreeSlotCount();
+  InferenceRequest retry;
+  retry.session_id = "retry";
+  retry.prompt = "hello";
+  retry.max_tokens = 1;
+  REQUIRE_FALSE(scheduler.Generate(std::move(retry)).get().no_backend);
+  CHECK(scheduler.SlotManager()->GetFreeSlotCount() == slots - 1);
 }
 
 TEST_CASE("Scheduler clamps admission to native KV slot capacity",
@@ -2680,6 +2709,7 @@ TEST_CASE("Scheduler fits all model capacities independently of load order",
 class PositionCheckingBackend : public LlamaCppBackend {
 public:
   std::map<int, int> pos_max; // seq -> last resident position (-1 = empty)
+  bool clear_zero_on_generate = false;
   bool hybrid_trim_fails = false;
   bool defer_prefill = false;
   bool split_decode = false;
@@ -2785,8 +2815,10 @@ public:
            const std::function<bool(const std::string &, const TokenLogprob *)>
                &on_chunk,
            const std::function<bool()> &, int, std::vector<TokenLogprob> *,
-           const std::vector<std::string> &) override {
+           const std::vector<std::string> &, int * = nullptr) override {
     ++generate_calls;
+    if (clear_zero_on_generate)
+      FreeSequence(0); // Standalone llama.cpp generation starts at position 0.
     if (on_chunk && !on_chunk("x", nullptr)) {
       return {};
     }
@@ -3045,6 +3077,33 @@ TEST_CASE("Scheduler reports only accepted cache reuse",
   }
 }
 
+TEST_CASE("Individual decode preserves the scheduler's prompt page references",
+          "[scheduler][page_pressure][cache_ownership]") {
+  SimpleTokenizer tokenizer;
+  auto cache = std::make_shared<PagedKVCache>(
+      8, 1024, PagedKVCache::EvictionPolicy::kLRU);
+  auto backend = std::make_shared<ReadyStubBackend>("ok");
+  BatchExecutor executor(&tokenizer, std::make_shared<CPUDeviceContext>(),
+                         cache, nullptr, nullptr);
+  InferenceRequest request;
+  request.sequence_id = 1;
+  request.n_past = 40;
+  // A backend can finish prefill without sampling the first token. Decode
+  // then runs individually while the scheduler still owns all prompt pages.
+  request.first_token = -1;
+  request.max_tokens = 1;
+  request.block_table = cache->ReserveBlocks(4);
+  auto pages = request.block_table;
+  RequestBatch batch;
+  batch.requests.push_back(&request);
+  auto result = executor.ExecuteBatch(batch, {backend});
+  REQUIRE(result.size() == 1);
+  REQUIRE(result.front().completion == "ok");
+  CHECK(request.block_table == pages);
+  cache->ReleaseBlocksRef(request.block_table);
+  CHECK(cache->NumFreeBlocks() == 8);
+}
+
 TEST_CASE("Scheduler releases blocks when admission or donation is declined",
           "[scheduler][cache_ownership]") {
   class TwoSequenceBackend : public PositionCheckingBackend {
@@ -3082,9 +3141,13 @@ TEST_CASE("Scheduler releases blocks when admission or donation is declined",
     request.prompt = "ownership";
     request.max_tokens = 2;
     const auto result = scheduler.Generate(std::move(request)).get();
-    REQUIRE_FALSE(result.no_backend);
+    CHECK(result.no_backend == slots_full);
+    CHECK(result.sequence_overloaded == slots_full);
     REQUIRE(result.cached_prompt_tokens == 0);
-    if (slots_full || scenario == "pages_full") {
+    if (slots_full) {
+      CHECK(backend->generate_calls == 0);
+      CHECK(scheduler.SlotManager()->GetFreeSlotCount() == 0);
+    } else if (scenario == "pages_full") {
       REQUIRE(backend->generate_calls == 1);
     }
     cache->ReleaseBlocksRef(held);
@@ -3374,6 +3437,7 @@ TEST_CASE("Scheduler never reuses one model's session KV in another model",
   disagg.decode_pool_size = 0;
   Scheduler scheduler(tokenizer, std::make_shared<CPUDeviceContext>(), cache,
                       router, nullptr, nullptr, {}, disagg, {}, config);
+  std::shared_ptr<PositionCheckingBackend> prior;
   for (const auto *model : {"amd", "nvidia", "amd"}) {
     InferenceRequest request;
     request.model = model;
@@ -3384,6 +3448,9 @@ TEST_CASE("Scheduler never reuses one model's session KV in another model",
     REQUIRE_FALSE(result.no_backend);
     REQUIRE(result.model_id == model);
     REQUIRE(result.cached_prompt_tokens == 0);
+    if (prior)
+      CHECK(prior->pos_max.at(0) == -1);
+    prior = result.model_id == "amd" ? amd : nvidia;
   }
   REQUIRE(amd->position_violations == 0);
   REQUIRE(nvidia->position_violations == 0);
@@ -3513,4 +3580,1137 @@ TEST_CASE("Embedding slices share admission with chat and preserve usage",
     }
   }
   REQUIRE(backend->position_violations == 0);
+}
+
+namespace {
+class LocalBatchBackend final : public PositionCheckingBackend {
+public:
+  bool in_place = false;
+  int prefix_copies = 0;
+  bool SupportsInPlacePrefixReuse() const override { return in_place; }
+  bool CopySequencePrefix(int source, int target, int tokens) override {
+    ++prefix_copies;
+    return PositionCheckingBackend::CopySequencePrefix(source, target, tokens);
+  }
+  int capacity = 2;
+  int token_cap = 512;
+  std::function<void(const std::vector<UnifiedBatchInput> &,
+                     std::vector<UnifiedBatchOutput> &)>
+      after_step;
+  int UnifiedBatchTokenCapacity() const override { return token_cap; }
+  std::function<void(const std::vector<UnifiedBatchInput> &)> on_step;
+  int SequenceCapacity() const override { return capacity; }
+  std::vector<int> TokenizeForCache(const std::string &prompt) const override {
+    return std::vector<int>(40, prompt.front());
+  }
+  std::function<void()> on_decode;
+  std::vector<UnifiedBatchOutput>
+  ExecuteUnifiedBatch(const std::vector<UnifiedBatchInput> &inputs) override {
+    if (on_step)
+      on_step(inputs);
+    if (on_decode && !inputs.empty() && inputs.front().tokens.size() == 1)
+      on_decode();
+    auto outputs = PositionCheckingBackend::ExecuteUnifiedBatch(inputs);
+    if (after_step)
+      after_step(inputs, outputs);
+    return outputs;
+  }
+};
+
+struct LocalBatchFixture {
+  SimpleTokenizer tokenizer;
+  MetricsRegistry metrics;
+  std::shared_ptr<LocalBatchBackend> backend =
+      std::make_shared<LocalBatchBackend>();
+  std::shared_ptr<PagedKVCache> cache = std::make_shared<PagedKVCache>(
+      32, 1024, PagedKVCache::EvictionPolicy::kLRU);
+  std::shared_ptr<SingleModelRouter> router =
+      std::make_shared<SingleModelRouter>();
+  std::shared_ptr<RadixPrefixCache> prefix;
+  std::unique_ptr<Scheduler> scheduler;
+
+  explicit LocalBatchFixture(bool reuse = false, int accumulation_ms = 2,
+                             bool refill = false, int budget = 16384,
+                             int workers = 0, int refill_limit = 0,
+                             int slots = 2, bool interleave = false,
+                             int spacing = 0, bool batch_prompts = false,
+                             int chunk = 512, std::size_t page_limit = 0,
+                             bool sessions = false) {
+    if (page_limit)
+      cache = std::make_shared<PagedKVCache>(
+          2, 1024, PagedKVCache::EvictionPolicy::kLRU, page_limit);
+    backend->capacity = slots;
+    ModelInfo info;
+    info.id = "local";
+    info.backend = "cpu";
+    REQUIRE(router->RegisterModel(info, backend));
+    if (reuse) {
+      prefix = std::make_shared<RadixPrefixCache>(
+          cache, [this](int seq, std::shared_ptr<BackendInterface>) {
+            scheduler->FreeSeqSlot(seq, 0, backend);
+          });
+    }
+    Scheduler::Config config;
+    config.metrics = &metrics;
+    config.min_batch_size = 8;
+    config.batch_accumulation_ms = accumulation_ms;
+    config.decode_refill = refill;
+    config.interleave_refill_prefill = interleave;
+    config.max_decode_refill_requests = refill_limit;
+    config.min_decode_steps_per_refill = spacing;
+    config.batch_refill_prefill = batch_prompts;
+    config.chunked_prefill_tokens = chunk;
+    config.max_batch_tokens = budget;
+    config.session_handles.enabled = sessions;
+    DisaggregatedConfig pools;
+    pools.decode_pool_size = workers;
+    scheduler = std::make_unique<Scheduler>(
+        tokenizer, std::make_shared<CPUDeviceContext>(), cache, router, nullptr,
+        prefix, FairnessConfig{}, pools, ModelSelectionOptions{}, config);
+  }
+
+  Scheduler::BatchSelection selection;
+  std::future<InferenceResult> add(int id, const std::string &prompt,
+                                   int tokens) {
+    auto p = SchedulerTestAccess::MakePendingRequest();
+    p->inference.id = p->sequence = id;
+    p->inference.prompt = prompt;
+    p->inference.model = "local";
+    p->inference.prompt_tokens = backend->TokenizeForCache(prompt);
+    p->inference.max_tokens = tokens;
+    p->inference.fairness.remaining_decode_tokens = tokens;
+    p->inference.phase = RequestPhase::kPrefill;
+    p->inference.enqueue_time = p->enqueue_time =
+        std::chrono::steady_clock::now();
+    selection.pending.push_back(p);
+    selection.batch.requests.push_back(&p->inference);
+    return p->promise.get_future();
+  }
+  void run() {
+    SchedulerTestAccess(*scheduler).ProcessBatch(std::move(selection));
+    selection = {};
+  }
+};
+} // namespace
+
+TEST_CASE("Longer prompts grow host pages to keep both rows active",
+          "[scheduler][local_batch][page_growth]") {
+  LocalBatchFixture f(false, 2, false, 16384, 0, 0, 2, false, 0, false, 512, 8);
+  auto first = f.add(1, "first", 3);
+  auto second = f.add(2, "second", 3);
+  std::size_t active = 0;
+  f.backend->on_decode = [&] {
+    active = std::max(active, f.cache->GetUsageSnapshot().used_blocks);
+  };
+  f.run();
+  CHECK(first.get().completion == "xxx");
+  CHECK(second.get().completion == "xxx");
+  CHECK(active == 8);
+  CHECK(f.cache->NumFreeBlocks() == 8);
+  CHECK(f.cache->NumAvailableHostBlocks() == 16);
+}
+
+TEST_CASE("A full page pool keeps selected rows resident across waves",
+          "[scheduler][local_batch][page_growth][page_pressure]") {
+  // Each 40-token prompt needs four pages. The first row finishes without
+  // requeueing, so only the second row should use individual generation.
+  LocalBatchFixture f(false, 2, false, 16384, 0, 0, 2, false, 0, false, 512, 4);
+  for (int wave = 0; wave < 3; ++wave) {
+    CAPTURE(wave);
+    auto first = f.add(2 * wave + 1, "first", 3);
+    auto second = f.add(2 * wave + 2, "second", 3);
+    f.run();
+    CHECK(first.get().completion == "xxx");
+    CHECK(second.get().completion == "x");
+    CHECK(f.backend->generate_calls == wave + 1);
+    CHECK(f.cache->NumFreeBlocks() == 4);
+    CHECK(f.cache->NumAvailableHostBlocks() == 8);
+    CHECK(f.scheduler->SlotManager()->GetFreeSlotCount() == 2);
+  }
+}
+
+TEST_CASE("Page pressure cannot overwrite a yielded sequence zero",
+          "[scheduler][local_batch][page_pressure][cache_ownership]") {
+  LocalBatchFixture f(false, 2, false, 16384, 0, 0, 2, false, 0, false, 512, 4);
+  f.backend->clear_zero_on_generate = true;
+  auto owner = f.add(1, "first", 3);
+  f.selection.pending.back()->inference.fairness.timeslice_tokens = 1;
+  auto overflow = f.add(2, "second", 3);
+  f.run();
+  const auto rejected = overflow.get();
+  CHECK(rejected.no_backend);
+  CHECK(rejected.sequence_overloaded);
+  CHECK(rejected.completion == "sequence_overloaded");
+  REQUIRE(owner.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  CHECK(owner.get().completion == "xxx");
+  CHECK(f.backend->generate_calls == 0);
+  CHECK(f.backend->position_violations == 0);
+  CHECK(f.cache->NumFreeBlocks() == 4);
+  CHECK(f.scheduler->SlotManager()->GetFreeSlotCount() == 2);
+}
+
+TEST_CASE("Page pressure cannot overwrite a retained session on sequence zero",
+          "[scheduler][local_batch][page_pressure][session_handles]") {
+  LocalBatchFixture f(false, 2, false, 16384, 0, 0, 2, false, 0, false, 512, 4,
+                      true);
+  f.backend->clear_zero_on_generate = true;
+  auto session = [&](int id) {
+    auto owner = f.add(id, "first", 3);
+    f.selection.pending.back()->inference.session_id = "retained";
+    f.run();
+    return owner.get();
+  };
+  REQUIRE(session(1).completion == "xxx");
+  REQUIRE(f.cache->NumFreeBlocks() == 0);
+  REQUIRE(f.scheduler->SlotManager()->GetFreeSlotCount() == 1);
+  const auto position = f.backend->pos_max.at(0);
+  auto overflow = f.add(2, "second", 3);
+  f.run();
+  const auto rejected = overflow.get();
+  CHECK(rejected.no_backend);
+  CHECK(rejected.sequence_overloaded);
+  CHECK(rejected.completion == "sequence_overloaded");
+  CHECK(f.backend->generate_calls == 0);
+  CHECK(f.backend->pos_max.at(0) == position);
+  const auto resumed = session(3);
+  CHECK(resumed.completion == "xxx");
+  CHECK(resumed.cached_prompt_tokens == 39);
+  CHECK(f.backend->position_violations == 0);
+  f.scheduler.reset();
+  CHECK(f.cache->NumFreeBlocks() == 4);
+}
+
+TEST_CASE("Local phased batches publish shorter replies before the next decode",
+          "[scheduler][local_batch]") {
+  LocalBatchFixture f;
+  const int short_limit = GENERATE(1, 2);
+  auto slow = f.add(1, "long", 4);
+  auto fast = f.add(2, "short", short_limit);
+  int steps = 0;
+  bool early = false;
+  f.backend->on_decode = [&] {
+    if (++steps == short_limit) {
+      early =
+          fast.wait_for(std::chrono::seconds(0)) == std::future_status::ready &&
+          slow.wait_for(std::chrono::seconds(0)) != std::future_status::ready &&
+          f.scheduler->SlotManager()->GetUsedSlotCount() == 1;
+    }
+  };
+  f.run();
+  CHECK(early);
+  auto reply = fast.get();
+  CHECK(reply.completion == std::string(short_limit, 'x'));
+  CHECK(reply.prompt_tokens == 40);
+  CHECK(reply.completion_tokens == short_limit);
+  CHECK(slow.get().completion == "xxxx");
+  CHECK(f.scheduler->SlotManager()->GetUsedSlotCount() == 0);
+  CHECK(f.cache->NumFreeBlocks() == 32);
+}
+
+TEST_CASE("Phased replies distinguish an early stop from a full token budget",
+          "[scheduler][local_batch][generation_usage]") {
+  LocalBatchFixture f;
+  auto early = f.add(1, "early", 4);
+  f.selection.pending.front()->inference.stop = {"xx"};
+  auto full = f.add(2, "full", 4);
+  f.run();
+  const auto stopped = early.get();
+  const auto limited = full.get();
+  CHECK(stopped.completion_tokens == 2);
+  CHECK_FALSE(stopped.finish_reason_length);
+  CHECK(limited.completion_tokens == 4);
+  CHECK(limited.finish_reason_length);
+}
+
+TEST_CASE("Saturated exact repeats reuse each completed slot in place",
+          "[scheduler][cache_ownership][prefix_transfer]") {
+  // A configured worker does not imply this backend uses split decode.
+  LocalBatchFixture f(true, 2, false, 16384, 1, 0, 8);
+  f.backend->in_place = true;
+  for (int wave = 0; wave < 4; ++wave) {
+    CAPTURE(wave);
+    // A backend that normally supports trimming can still reject a suffix.
+    f.backend->hybrid_trim_fails = wave == 3;
+    std::vector<std::future<InferenceResult>> replies;
+    for (int i = 0; i < 8; ++i) {
+      const int prompt = wave % 2 ? 7 - i : i;
+      replies.push_back(
+          f.add(1 + 8 * wave + i, std::string(1, 'a' + prompt), 2));
+    }
+    f.run();
+    for (auto &reply : replies) {
+      const auto result = reply.get();
+      REQUIRE(result.completion == "xx");
+      CHECK(result.cached_prompt_tokens == (wave == 1 || wave == 2 ? 39 : 0));
+    }
+    CHECK(f.backend->prefix_copies == 0);
+    CHECK(f.backend->position_violations == 0);
+    CHECK(f.backend->generate_calls == 0);
+    REQUIRE(f.prefix->LiveSequences() == 8);
+    CHECK(f.cache->NumFreeBlocks() == 0);
+    for (const auto &slot : f.scheduler->SlotManager()->GetSlotStatus()) {
+      CHECK(slot.generation == static_cast<uint64_t>(wave + 1));
+    }
+  }
+  while (f.prefix->LiveSequences() > 0)
+    REQUIRE(f.prefix->EvictOneSequence());
+  CHECK(f.scheduler->SlotManager()->GetFreeSlotCount() == 8);
+  CHECK(f.cache->NumFreeBlocks() == 32);
+}
+
+TEST_CASE("Matching prompts from different principals cannot share KV",
+          "[scheduler][cache_ownership][prefix_isolation]") {
+  const int slots = GENERATE(1, 2);
+  LocalBatchFixture f(true, 2, false, 16384, 0, 0, slots);
+  f.backend->in_place = true;
+  auto run = [&](int id, const std::string &subject) {
+    auto response = f.add(id, "same", 2);
+    f.selection.pending.back()->inference.cache_subject = subject;
+    f.run();
+    return response.get();
+  };
+  CHECK(run(1, "alice").cached_prompt_tokens == 0);
+  CHECK(run(2, "bob").cached_prompt_tokens == 0);
+  CHECK(f.backend->prefix_copies == 0);
+  CHECK(run(3, "bob").cached_prompt_tokens == 39);
+  CHECK(run(4, "alice").cached_prompt_tokens == 0);
+  CHECK(f.backend->position_violations == 0);
+  while (f.prefix->LiveSequences() > 0)
+    REQUIRE(f.prefix->EvictOneSequence());
+  CHECK(f.cache->NumFreeBlocks() == 32);
+}
+
+TEST_CASE(
+    "Standalone writers exclude phased slot zero only on their own backend",
+    "[slot_manager][page_pressure]") {
+  scheduler::SequenceSlotManager slots(2);
+  LocalBatchBackend a;
+  LocalBatchBackend b;
+  REQUIRE(slots.TryBeginStandalone(&a));
+  CHECK_FALSE(slots.TryBeginStandalone(&a));
+  REQUIRE(slots.TryBeginStandalone(&b));
+  CHECK_FALSE(slots.AcquireLease(1, 1, &a));
+  const auto second = slots.AcquireLease(2, 2, &a);
+  REQUIRE(second);
+  CHECK(second->slot_id == 1);
+  slots.EndStandalone(&b);
+  const auto first = slots.AcquireLease(3, 1, &b);
+  REQUIRE(first);
+  CHECK(first->slot_id == 0);
+  CHECK_FALSE(slots.TryBeginStandalone(&b));
+  slots.EndStandalone(&a);
+  REQUIRE(slots.ReleaseLease(*first));
+  REQUIRE(slots.ReleaseLease(*second));
+  REQUIRE(slots.TryBeginStandalone(&b));
+  slots.EndStandalone(&b);
+}
+
+TEST_CASE("Retained sessions use the authenticated cache subject",
+          "[scheduler][cache_ownership][session_handles]") {
+  LocalBatchFixture f(false, 2, false, 16384, 0, 0, 2, false, 0, false, 512, 0,
+                      true);
+  auto run = [&](int id, const char *subject) {
+    auto future = f.add(id, "repeat", 2);
+    auto &req = f.selection.pending.back()->inference;
+    req.session_id = "shared-name";
+    req.cache_subject = subject;
+    f.run();
+    return future.get();
+  };
+  REQUIRE(run(1, "alice").cached_prompt_tokens == 0);
+  CHECK(run(2, "bob").cached_prompt_tokens == 0);
+  CHECK(run(3, "alice").cached_prompt_tokens == 39);
+  CHECK(run(4, "bob").cached_prompt_tokens == 39);
+  CHECK(f.scheduler->SlotManager()->GetFreeSlotCount() == 0);
+  f.scheduler.reset();
+  CHECK(f.cache->NumFreeBlocks() == 32);
+}
+
+TEST_CASE("Standalone generation preserves sequence zero on another model",
+          "[scheduler][page_pressure][cache_ownership]") {
+  LocalBatchFixture f(true, 2, false, 16384, 0, 0, 1);
+  f.backend->in_place = true;
+  auto other = std::make_shared<LocalBatchBackend>();
+  ModelInfo info;
+  info.id = "other";
+  info.backend = "cpu";
+  REQUIRE(f.router->RegisterModel(info, other));
+  auto first = f.add(1, "alpha", 2);
+  f.run();
+  REQUIRE(first.get().completion == "xx");
+  REQUIRE(f.prefix->LiveSequences() == 1);
+  auto legacy = f.add(2, "beta", 2);
+  f.selection.pending.back()->inference.model = info.id;
+  f.selection.pending.back()->inference.response_format.has_format = true;
+  f.run();
+  CHECK_FALSE(legacy.get().no_backend);
+  CHECK(other->generate_calls == 1);
+  CHECK(f.prefix->LiveSequences() == 1);
+  auto repeat = f.add(3, "alpha", 2);
+  f.run();
+  CHECK(repeat.get().cached_prompt_tokens == 39);
+  CHECK(f.backend->position_violations == 0);
+  REQUIRE(f.prefix->EvictOneSequence());
+  CHECK(f.cache->NumFreeBlocks() == 32);
+}
+
+TEST_CASE("Legacy generation invalidates retained sequence zero",
+          "[scheduler][cache_ownership][prefix_isolation]") {
+  LocalBatchFixture f(true, 2, false, 16384, 0, 0, 1);
+  f.backend->in_place = true;
+  auto first = f.add(1, "alpha", 2);
+  f.run();
+  REQUIRE(first.get().completion == "xx");
+  REQUIRE(f.prefix->LiveSequences() == 1);
+  auto legacy = f.add(2, "beta", 2);
+  f.selection.pending.back()->inference.response_format.has_format = true;
+  f.run();
+  CHECK_FALSE(legacy.get().no_backend);
+  CHECK(f.backend->generate_calls == 1);
+  CHECK(f.prefix->LiveSequences() == 0);
+  auto repeat = f.add(3, "alpha", 2);
+  f.run();
+  CHECK(repeat.get().cached_prompt_tokens == 0);
+  CHECK(f.backend->position_violations == 0);
+  REQUIRE(f.prefix->EvictOneSequence());
+  CHECK(f.cache->NumFreeBlocks() == 32);
+}
+
+TEST_CASE("Deferred device results cannot donate overwritten sequence zero",
+          "[scheduler][cache_ownership][prefix_isolation]") {
+  class PlacedBackend final : public PositionCheckingBackend {
+  public:
+    explicit PlacedBackend(std::string name) : name_(std::move(name)) {}
+    DevicePlacement Placement() const override {
+      DevicePlacement p;
+      p.state = "verified_weights";
+      p.effective = name_;
+      return p;
+    }
+
+  private:
+    std::string name_;
+  };
+  auto a = std::make_shared<PlacedBackend>("rocm:0");
+  auto b = std::make_shared<PlacedBackend>("cuda:0");
+  SimpleTokenizer tokenizer;
+  BatchExecutor executor(&tokenizer, std::make_shared<CPUDeviceContext>(),
+                         nullptr, nullptr, nullptr);
+  InferenceRequest first, other, legacy;
+  for (auto *req : {&first, &other}) {
+    req->sequence_id = 0;
+    req->phase = RequestPhase::kPrefill;
+    req->n_past = 0;
+    req->bpe_prompt_tokens = {1, 2, 3};
+    req->max_tokens = 2;
+  }
+  legacy.prompt = "structured";
+  legacy.max_tokens = 2;
+  legacy.response_format.has_format = true;
+  RequestBatch batch;
+  batch.requests = {&first, &other, &legacy};
+  const auto replies = executor.ExecuteBatch(batch, {a, b, a});
+  REQUIRE(replies.size() == 3);
+  REQUIRE(a->generate_calls == 1);
+  CHECK_FALSE(first.cache_prefill_complete);
+  CHECK(other.cache_prefill_complete);
+}
+
+TEST_CASE("Cold full batches avoid immediately replacing every evicted donor",
+          "[scheduler][local_batch]") {
+  LocalBatchFixture f(true);
+  for (int wave = 0; wave < 2; ++wave) {
+    auto first = f.add(2 * wave + 1, wave ? "c" : "a", 2);
+    auto second = f.add(2 * wave + 2, wave ? "d" : "b", 2);
+    f.run();
+    CHECK(first.get().completion == "xx");
+    CHECK(second.get().completion == "xx");
+    CHECK(f.prefix->LiveSequences() == (wave ? 0 : 2));
+  }
+  CHECK(f.cache->NumFreeBlocks() == 32);
+  CHECK(f.scheduler->SlotManager()->GetUsedSlotCount() == 0);
+  CHECK(f.backend->position_violations == 0);
+}
+
+TEST_CASE(
+    "Phased batches measure scheduler prefill and cap the accumulation target",
+    "[scheduler][local_batch]") {
+  LocalBatchFixture f;
+  CHECK(SchedulerTestAccess(*f.scheduler).min_batch_size() == 2);
+  auto result = f.add(1, "test", 2);
+  f.run();
+  CHECK(result.get().completion == "xx");
+  const auto text = f.metrics.RenderPrometheus();
+  CHECK(text.find("inferflux_prefill_duration_ms_count{backend=\"cpu\"} 1\n") !=
+        std::string::npos);
+}
+
+TEST_CASE("An aged request does not wait for a second batch window",
+          "[scheduler][local_batch][queue_budget]") {
+  using namespace std::chrono_literals;
+  LocalBatchFixture f(false, 5000);
+  auto result = f.add(1, "aged", 2);
+  auto pending = f.selection.pending.front();
+  pending->inference.phase = RequestPhase::kPending;
+  pending->inference.enqueue_time = pending->enqueue_time =
+      std::chrono::steady_clock::now() - 10s;
+  SchedulerTestAccess access(*f.scheduler);
+  {
+    std::lock_guard<std::mutex> lock(access.queue_mutex());
+    access.pending_prefill().push_back(pending);
+  }
+  access.notify_prefill();
+  REQUIRE(result.wait_for(1s) == std::future_status::ready);
+  CHECK(result.get().completion == "xx");
+}
+
+TEST_CASE("A cancelled peer releases its lease without a prefix donation",
+          "[scheduler][local_batch]") {
+  LocalBatchFixture f(true);
+  auto cancelled = f.add(1, "abandoned", 3);
+  auto flag = std::make_shared<std::atomic<bool>>(false);
+  f.selection.pending.front()->inference.cancellation_flag = flag;
+  auto other = f.add(2, "complete", 4);
+  f.backend->on_decode = [flag] { flag->store(true); };
+  f.run();
+  CHECK(cancelled.get().completion_tokens < 3);
+  CHECK(other.get().completion == "xxxx");
+  CHECK(f.prefix->LiveSequences() == 1);
+  CHECK(f.prefix->EvictOneSequence());
+  CHECK(f.cache->NumFreeBlocks() == 32);
+}
+
+TEST_CASE("Local decode refills a free slot without restarting its peer",
+          "[scheduler][local_batch][decode_refill]") {
+  using namespace std::chrono_literals;
+  const bool refill = GENERATE(false, true);
+  const int budget = GENERATE(64, 160);
+  const int workers = GENERATE(0, 1);
+  std::string streamed;
+  std::future<InferenceResult> replacement;
+  bool observed = false;
+  int issued_at = -1;
+  LocalBatchFixture f(false, 10, refill, budget, workers);
+  f.backend->on_decode = [&] {
+    if (!replacement.valid()) {
+      InferenceRequest next;
+      next.model = "local";
+      next.prompt = "third";
+      next.priority = 3;
+      next.prompt_tokens.assign(40, 3);
+      next.max_tokens = 2;
+      next.on_token = [&](const auto &, const auto *) {
+        if (issued_at < 0)
+          issued_at = static_cast<int>(streamed.size());
+      };
+      replacement = f.scheduler->Generate(std::move(next));
+    } else if (replacement.wait_for(0s) == std::future_status::ready) {
+      observed = true;
+    }
+  };
+  InferenceRequest slow;
+  slow.model = "local";
+  slow.prompt = "long";
+  slow.prompt_tokens.assign(40, 1);
+  slow.max_tokens = 8;
+  slow.on_token = [&](const std::string &piece, const auto *) {
+    streamed += piece;
+  };
+  InferenceRequest fast;
+  fast.model = "local";
+  fast.prompt = "short";
+  fast.prompt_tokens.assign(20, 2);
+  fast.max_tokens = 1;
+  auto first = f.scheduler->Generate(std::move(slow));
+  auto second = f.scheduler->Generate(std::move(fast));
+  REQUIRE(first.wait_for(2s) == std::future_status::ready);
+  auto reply = first.get();
+  REQUIRE(second.wait_for(2s) == std::future_status::ready);
+  CHECK(second.get().completion == "x");
+  REQUIRE(replacement.valid());
+  REQUIRE(replacement.wait_for(2s) == std::future_status::ready);
+  CHECK(replacement.get().completion == "xx");
+  CHECK(reply.completion == "xxxxxxxx");
+  CHECK(reply.completion_tokens == 8);
+  CHECK(streamed == reply.completion);
+  CHECK(f.metrics.RenderPrometheus().find(
+            "inferflux_fairness_tokens_total{priority=\"3\"} 42\n") !=
+        std::string::npos);
+  CHECK(observed == (refill && budget >= 80));
+  CHECK((issued_at < 8) == (refill && budget >= 80));
+  CHECK(f.backend->position_violations == 0);
+  CHECK(f.scheduler->SlotManager()->GetUsedSlotCount() == 0);
+  CHECK(f.cache->NumFreeBlocks() == 32);
+}
+
+TEST_CASE("An initially single decode can reuse the other row multiple times",
+          "[scheduler][local_batch][decode_refill]") {
+  using namespace std::chrono_literals;
+  std::vector<std::future<InferenceResult>> replacements;
+  int completed_early = 0;
+  LocalBatchFixture f(false, 0, true);
+  f.backend->on_decode = [&] {
+    if (replacements.empty()) {
+      for (int limit : {1, 2, 1}) {
+        InferenceRequest req;
+        req.model = "local";
+        req.prompt = "replacement";
+        req.max_tokens = limit;
+        replacements.push_back(f.scheduler->Generate(std::move(req)));
+      }
+    }
+    completed_early = static_cast<int>(std::count_if(
+        replacements.begin(), replacements.end(), [](auto &reply) {
+          return reply.wait_for(0s) == std::future_status::ready;
+        }));
+  };
+  InferenceRequest first;
+  first.model = "local";
+  first.prompt = "long";
+  first.max_tokens = 12;
+  auto slow = f.scheduler->Generate(std::move(first));
+  REQUIRE(slow.wait_for(2s) == std::future_status::ready);
+  CHECK(slow.get().completion == std::string(12, 'x'));
+  REQUIRE(replacements.size() == 3);
+  REQUIRE(completed_early == 3);
+  CHECK(replacements[0].get().completion == "x");
+  CHECK(replacements[1].get().completion == "xx");
+  CHECK(replacements[2].get().completion == "x");
+  CHECK(f.backend->position_violations == 0);
+  CHECK(f.scheduler->SlotManager()->GetUsedSlotCount() == 0);
+  CHECK(f.cache->NumFreeBlocks() == 32);
+  CHECK(f.metrics.RenderPrometheus().find(
+            "inferflux_scheduler_decode_assembly_selected_total{mode=\"local_"
+            "refill\"") != std::string::npos);
+}
+
+TEST_CASE("Refill honors ranked queue barriers and preemption settings",
+          "[scheduler][local_batch][decode_refill]") {
+  using namespace std::chrono_literals;
+  const bool preemption = GENERATE(false, true);
+  std::vector<std::future<InferenceResult>> waiting;
+  std::string order;
+  LocalBatchFixture f(false, 0, true);
+  if (preemption) {
+    FairnessConfig rules;
+    rules.enable_preemption = true;
+    f.scheduler->UpdateFairnessConfig(rules);
+  }
+  auto submit = [&](char label, int priority, int limit) {
+    InferenceRequest req;
+    req.model = "local";
+    req.prompt = std::string(1, label);
+    req.max_tokens = limit;
+    req.priority = priority;
+    // This request needs ordinary admission even when preemption is off.
+    if (label == 'H' && !preemption)
+      req.session_id = "session";
+    req.on_token = [&, label](const auto &, const auto *) { order += label; };
+    return f.scheduler->Generate(std::move(req));
+  };
+  f.backend->on_decode = [&] {
+    if (waiting.empty()) {
+      waiting.push_back(submit('L', 1, 1));
+      waiting.push_back(submit('H', 9, 1));
+    }
+  };
+  auto first = submit('A', 0, 5);
+  REQUIRE(first.wait_for(2s) == std::future_status::ready);
+  CHECK(first.get().completion_tokens == 5);
+  REQUIRE(waiting.size() == 2);
+  for (auto &result : waiting) {
+    REQUIRE(result.wait_for(2s) == std::future_status::ready);
+    CHECK(result.get().completion_tokens == 1);
+  }
+  CHECK(order == "AAAAAHL");
+  CHECK(f.backend->position_violations == 0);
+  CHECK(f.scheduler->SlotManager()->GetUsedSlotCount() == 0);
+}
+
+TEST_CASE("A running decode limits new prompts across all vacant rows",
+          "[scheduler][decode_refill][bounded_refill]") {
+  using namespace std::chrono_literals;
+  const int slots = GENERATE(2, 4);
+  const int limit = GENERATE(0, 1, 2);
+  std::vector<std::future<InferenceResult>> waiting;
+  std::string order;
+  LocalBatchFixture f(false, 0, true, 16384, 1, limit, slots);
+  f.backend->on_decode = [&] {
+    if (!waiting.empty())
+      return;
+    for (int i = 0; i < 3; ++i) {
+      InferenceRequest next;
+      next.model = "local";
+      next.prompt = "new";
+      next.max_tokens = 1;
+      next.on_token = [&](const auto &, const auto *) { order += 'B'; };
+      waiting.push_back(f.scheduler->Generate(std::move(next)));
+    }
+  };
+  InferenceRequest long_req;
+  long_req.model = "local";
+  long_req.prompt = "original";
+  long_req.max_tokens = 9;
+  long_req.on_token = [&](const auto &, const auto *) { order += 'A'; };
+  auto first = f.scheduler->Generate(std::move(long_req));
+  REQUIRE(first.wait_for(2s) == std::future_status::ready);
+  CHECK(first.get().completion == std::string(9, 'x'));
+  REQUIRE(waiting.size() == 3);
+  for (auto &result : waiting) {
+    REQUIRE(result.wait_for(2s) == std::future_status::ready);
+    CHECK(result.get().completion == "x");
+  }
+  REQUIRE(order.size() == 12);
+  CAPTURE(order);
+  const auto last = std::find(order.rbegin(), order.rend(), 'A');
+  REQUIRE(last != order.rend());
+  CHECK(std::count(order.begin(), last.base(), 'B') ==
+        (limit == 0 ? 3 : limit));
+  CHECK(f.backend->position_violations == 0);
+  CHECK(f.scheduler->SlotManager()->GetUsedSlotCount() == 0);
+  CHECK(f.cache->NumFreeBlocks() == 32);
+}
+
+TEST_CASE("A replacement has its own allowance when the older row finishes",
+          "[scheduler][decode_refill][bounded_refill]") {
+  using namespace std::chrono_literals;
+  std::vector<std::future<InferenceResult>> waiting;
+  std::string order;
+  LocalBatchFixture f(false, 0, true, 16384, 1, 1, 4);
+  auto submit = [&](char label, int tokens) {
+    InferenceRequest req;
+    req.model = "local";
+    req.prompt = std::string(1, label);
+    req.max_tokens = tokens;
+    req.on_token = [&, label](const auto &, const auto *) { order += label; };
+    return f.scheduler->Generate(std::move(req));
+  };
+  f.backend->on_decode = [&] {
+    if (!waiting.empty())
+      return;
+    waiting.push_back(submit('B', 8));
+    waiting.push_back(submit('C', 1));
+    waiting.push_back(submit('D', 1));
+  };
+  auto first = submit('A', 4);
+  REQUIRE(first.wait_for(2s) == std::future_status::ready);
+  CHECK(first.get().completion == "xxxx");
+  REQUIRE(waiting.size() == 3);
+  for (auto &result : waiting) {
+    REQUIRE(result.wait_for(2s) == std::future_status::ready);
+    CHECK_FALSE(result.get().no_backend);
+  }
+  CAPTURE(order);
+  REQUIRE(order.size() == 14);
+  CHECK(order.find('B') < order.rfind('A'));
+  CHECK(order.rfind('A') < order.find('C'));
+  CHECK(order.find('C') < order.rfind('B'));
+  CHECK(order.rfind('B') < order.find('D'));
+  CHECK(f.backend->position_violations == 0);
+  CHECK(f.scheduler->SlotManager()->GetUsedSlotCount() == 0);
+  CHECK(f.cache->NumFreeBlocks() == 32);
+}
+
+TEST_CASE("Refill pacing reserves decode progress across all vacant rows",
+          "[scheduler][decode_refill][paced_refill]") {
+  using namespace std::chrono_literals;
+  const bool interleave = GENERATE(false, true);
+  const int workers = GENERATE(0, 1);
+  struct Scenario {
+    int spacing;
+    int enqueue_at;
+    int limit;
+    std::vector<int> expected;
+  };
+  const auto scenario =
+      GENERATE(Scenario{0, 1, 0, {1, 1, 1}}, Scenario{3, 1, 0, {3, 6, 9}},
+               Scenario{2, 5, 0, {5, 7, 9}}, Scenario{3, 1, 2, {3, 6, 11}},
+               Scenario{20, 1, 0, {11, 11, 11}});
+  CAPTURE(workers, interleave, scenario.spacing, scenario.enqueue_at,
+          scenario.limit);
+  int steps = 0;
+  std::vector<int> admissions;
+  std::vector<std::future<InferenceResult>> waiting;
+  LocalBatchFixture f(false, 0, true, 16384, workers, scenario.limit, 4,
+                      interleave, scenario.spacing);
+  f.backend->on_step = [&](const auto &inputs) {
+    bool decoding = false;
+    for (const auto &in : inputs) {
+      if (in.n_past == 0 && in.tokens.front() == 'B')
+        admissions.push_back(steps);
+      if (in.n_past >= 40)
+        decoding = true;
+    }
+    if (!decoding || ++steps != scenario.enqueue_at)
+      return;
+    for (int i = 0; i < 3; ++i) {
+      InferenceRequest next;
+      next.prompt = "B";
+      next.model = "local";
+      next.max_tokens = 1;
+      waiting.push_back(f.scheduler->Generate(std::move(next)));
+    }
+  };
+  InferenceRequest original;
+  original.model = "local";
+  original.prompt = "A";
+  original.max_tokens = 12;
+  auto first = f.scheduler->Generate(std::move(original));
+  REQUIRE(first.wait_for(2s) == std::future_status::ready);
+  REQUIRE(first.get().completion == std::string(12, 'x'));
+  REQUIRE(waiting.size() == 3);
+  for (auto &future : waiting) {
+    REQUIRE(future.wait_for(2s) == std::future_status::ready);
+    CHECK(future.get().completion == "x");
+  }
+  f.scheduler.reset();
+  CHECK(admissions == scenario.expected);
+  CHECK(steps == 11);
+  CHECK(f.backend->position_violations == 0);
+  CHECK(f.cache->NumFreeBlocks() == 32);
+  const auto text = f.metrics.RenderPrometheus();
+  for (const std::string phase : {"backend", "admission", "other"}) {
+    CHECK(text.find("inferflux_scheduler_phased_time_us_total{phase=\"" +
+                    phase + "\"} ") != std::string::npos);
+  }
+}
+
+TEST_CASE("Synchronous refill splits prompt chunks around live decode tokens",
+          "[scheduler][decode_refill][mixed_refill]") {
+  using namespace std::chrono_literals;
+  const bool interleave = GENERATE(false, true);
+  const int workers = GENERATE(0, 1);
+  const int capacity = GENERATE(2, 13);
+  std::vector<std::future<InferenceResult>> waiting;
+  int mixed = 0, mixed_prompt_tokens = 0, max_submitted = 0;
+  bool correct_logits = true;
+  LocalBatchFixture f(false, 0, true, 16384, workers, 0, 3, interleave);
+  f.backend->token_cap = capacity;
+  f.backend->on_step = [&](const auto &inputs) {
+    int prompts = 0, decodes = 0;
+    for (const auto &in : inputs) {
+      int count = static_cast<int>(in.tokens.size());
+      if (in.n_past < 40)
+        prompts += count;
+      else
+        decodes += count;
+      correct_logits &= in.request_logits == (in.n_past + count >= 40);
+    }
+    max_submitted = std::max(max_submitted, prompts + decodes);
+    if (prompts && decodes) {
+      ++mixed;
+      mixed_prompt_tokens += prompts;
+    }
+    if (decodes && waiting.empty()) {
+      for (int i = 0; i < 2; ++i) {
+        InferenceRequest next;
+        next.prompt = "replacement";
+        next.model = "local";
+        next.max_tokens = 2;
+        waiting.push_back(f.scheduler->Generate(std::move(next)));
+      }
+    }
+  };
+  InferenceRequest req;
+  req.model = "local";
+  req.prompt = "long";
+  req.max_tokens = 16;
+  auto first = f.scheduler->Generate(std::move(req));
+  REQUIRE(first.wait_for(2s) == std::future_status::ready);
+  CHECK(first.get().completion == std::string(16, 'x'));
+  REQUIRE(waiting.size() == 2);
+  for (auto &reply : waiting) {
+    REQUIRE(reply.wait_for(2s) == std::future_status::ready);
+    auto result = reply.get();
+    CHECK(result.completion == "xx");
+    CHECK(result.prompt_tokens == 40);
+  }
+  if (!interleave) {
+    CHECK(mixed == 0);
+  } else if (capacity == 13) {
+    // One decode token leaves six tokens for each 40-token prompt.
+    CHECK(mixed == 7);
+    CHECK(mixed_prompt_tokens == 80);
+  } else {
+    // Only one new row fits. The other waits for the next vacancy.
+    CHECK(mixed > 0);
+    CHECK(mixed_prompt_tokens == mixed);
+  }
+  CHECK(max_submitted <= capacity);
+  CHECK(correct_logits);
+  CHECK(f.backend->position_violations == 0);
+  CHECK(f.scheduler->SlotManager()->GetUsedSlotCount() == 0);
+  CHECK(f.cache->NumFreeBlocks() == 32);
+  // The last promise is delivered before the executor publishes group
+  // metrics. Join the worker before checking the final step count.
+  f.scheduler.reset();
+  if (mixed > 0) {
+    const auto metric =
+        "inferflux_scheduler_decode_step_loops_total{mode=\"mixed_refill\"} " +
+        std::to_string(mixed) + "\n";
+    CHECK(f.metrics.RenderPrometheus().find(metric) != std::string::npos);
+  }
+}
+
+TEST_CASE("Cancelling a partial refill preserves the original decode and cache",
+          "[scheduler][decode_refill][mixed_refill]") {
+  using namespace std::chrono_literals;
+  std::future<InferenceResult> replacement;
+  auto cancel = std::make_shared<std::atomic<bool>>(false);
+  int mixed = 0;
+  LocalBatchFixture f(true, 0, true, 16384, 1, 1, 2, true);
+  f.backend->token_cap = 12;
+  f.backend->on_step = [&](const auto &inputs) {
+    if (inputs.size() == 2) {
+      ++mixed;
+      cancel->store(true);
+    }
+    if (!replacement.valid() && inputs.front().n_past >= 40) {
+      InferenceRequest req;
+      req.model = "local";
+      req.prompt = "cancel";
+      req.max_tokens = 3;
+      req.cancellation_flag = cancel;
+      replacement = f.scheduler->Generate(std::move(req));
+    }
+  };
+  InferenceRequest req;
+  req.model = "local";
+  req.prompt = "original";
+  req.max_tokens = 10;
+  auto first = f.scheduler->Generate(std::move(req));
+  REQUIRE(first.wait_for(2s) == std::future_status::ready);
+  CHECK(first.get().completion == std::string(10, 'x'));
+  REQUIRE(replacement.valid());
+  REQUIRE(replacement.wait_for(2s) == std::future_status::ready);
+  auto cancelled = replacement.get();
+  CHECK(cancelled.completion_tokens == 0);
+  CHECK(cancelled.cached_prompt_tokens == 0);
+  CHECK(mixed == 1);
+  CHECK(f.backend->position_violations == 0);
+  CHECK(f.prefix->LiveSequences() == 1);
+  CHECK(f.prefix->EvictOneSequence());
+  CHECK(f.scheduler->SlotManager()->GetUsedSlotCount() == 0);
+  CHECK(f.cache->NumFreeBlocks() == 32);
+}
+
+TEST_CASE("Mixed refill replays the correct suffix after a prefix lookup",
+          "[scheduler][decode_refill][mixed_refill]") {
+  using namespace std::chrono_literals;
+  const bool copy_fails = GENERATE(false, true);
+  std::future<InferenceResult> replacement;
+  int prompt_tokens_in_mixed_calls = 0;
+  LocalBatchFixture f(true, 0, true, 16384, 1, 1, 3, true);
+  f.backend->token_cap = 12;
+  auto submit = [&](const std::string &prompt, int tokens) {
+    InferenceRequest req;
+    req.model = "local";
+    req.prompt = prompt;
+    req.max_tokens = tokens;
+    return f.scheduler->Generate(std::move(req));
+  };
+  auto seed = submit("seed", 1);
+  REQUIRE(seed.wait_for(2s) == std::future_status::ready);
+  REQUIRE(seed.get().completion == "x");
+  REQUIRE(f.prefix->LiveSequences() == 1);
+  f.backend->hybrid_trim_fails = copy_fails;
+  f.backend->on_step = [&](const auto &inputs) {
+    if (!replacement.valid() && inputs.front().n_past >= 40)
+      replacement = submit("seed", 2);
+    if (inputs.size() == 2) {
+      for (const auto &in : inputs)
+        if (in.n_past < 40)
+          prompt_tokens_in_mixed_calls += static_cast<int>(in.tokens.size());
+    }
+  };
+  auto original = submit("long", 12);
+  REQUIRE(original.wait_for(2s) == std::future_status::ready);
+  CHECK(original.get().completion_tokens == 12);
+  REQUIRE(replacement.valid());
+  REQUIRE(replacement.wait_for(2s) == std::future_status::ready);
+  auto result = replacement.get();
+  CHECK(result.completion == "xx");
+  CHECK(result.cached_prompt_tokens == (copy_fails ? 0 : 39));
+  CHECK(prompt_tokens_in_mixed_calls == (copy_fails ? 40 : 1));
+  CHECK(f.backend->position_violations == 0);
+  while (f.prefix->LiveSequences() > 0)
+    REQUIRE(f.prefix->EvictOneSequence());
+  CHECK(f.scheduler->SlotManager()->GetUsedSlotCount() == 0);
+  CHECK(f.cache->NumFreeBlocks() == 32);
+}
+
+TEST_CASE("Standalone refill batches complete prompts within both token caps",
+          "[scheduler][decode_refill][batched_refill]") {
+  using namespace std::chrono_literals;
+  struct Scenario {
+    bool enabled;
+    int capacity;
+    int chunk;
+    std::vector<int> widths;
+  };
+  const auto scenario = GENERATE(
+      Scenario{false, 120, 512, {1, 1, 1}}, Scenario{true, 120, 512, {3}},
+      Scenario{true, 80, 512, {2, 1}}, Scenario{true, 120, 80, {2, 1}},
+      Scenario{true, 79, 512, {1, 1, 1}},
+      Scenario{true, 120, 25, {1, 1, 1, 1, 1, 1}});
+  const int workers = GENERATE(0, 1);
+  CAPTURE(workers, scenario.enabled, scenario.capacity, scenario.chunk);
+  std::vector<std::future<InferenceResult>> waiting;
+  std::vector<int> widths;
+  bool valid = true;
+  LocalBatchFixture f(false, 0, true, 16384, workers, 0, 4, false, 0,
+                      scenario.enabled, scenario.chunk);
+  f.backend->token_cap = scenario.capacity;
+  f.backend->after_step = [&](const auto &inputs, auto &outputs) {
+    if (inputs.front().n_past >= 40 && waiting.empty()) {
+      for (char c : std::string("BCD")) {
+        InferenceRequest req;
+        req.prompt = std::string(1, c);
+        req.client_request_id = req.prompt;
+        req.sampling.seed = c;
+        req.model = "local";
+        req.max_tokens = 2;
+        waiting.push_back(f.scheduler->Generate(std::move(req)));
+      }
+      return;
+    }
+    if (waiting.empty() || inputs.front().n_past >= 40)
+      return;
+    widths.push_back(static_cast<int>(inputs.size()));
+    int total = 0;
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      const auto &in = inputs[i];
+      const char token = static_cast<char>(in.tokens.front());
+      total += static_cast<int>(in.tokens.size());
+      valid &= in.n_past < 40 && in.sequence_generation != 0 &&
+               in.sampling.seed == static_cast<unsigned>(token) &&
+               in.request_logits == (in.n_past + in.tokens.size() == 40);
+      if (inputs.size() > 1)
+        valid &= in.client_request_id == std::string(1, token);
+      if (in.request_logits && i < outputs.size())
+        outputs[i].piece = std::string(1, token);
+    }
+    valid &= total <= std::min(scenario.capacity, scenario.chunk);
+  };
+  InferenceRequest req;
+  req.model = "local";
+  req.prompt = "A";
+  req.max_tokens = 8;
+  auto first = f.scheduler->Generate(std::move(req));
+  REQUIRE(first.wait_for(2s) == std::future_status::ready);
+  REQUIRE(first.get().completion == "xxxxxxxx");
+  REQUIRE(waiting.size() == 3);
+  for (int i = 0; i < 3; ++i) {
+    REQUIRE(waiting[i].wait_for(2s) == std::future_status::ready);
+    CHECK(waiting[i].get().completion == std::string(1, 'B' + i) + "x");
+  }
+  CHECK(widths == scenario.widths);
+  CHECK(valid);
+  CHECK(f.backend->position_violations == 0);
+  CHECK(f.scheduler->SlotManager()->GetUsedSlotCount() == 0);
+  CHECK(f.cache->NumFreeBlocks() == 32);
+}
+
+TEST_CASE("A failed batched prompt restarts from clean KV without replaying "
+          "successful peers",
+          "[scheduler][decode_refill][batched_refill]") {
+  using namespace std::chrono_literals;
+  const bool missing_output = GENERATE(false, true);
+  std::vector<std::future<InferenceResult>> waiting;
+  std::string replayed;
+  int batches = 0;
+  LocalBatchFixture f(false, 0, true, 16384, 1, 0, 3, false, 0, true);
+  f.backend->after_step = [&](const auto &inputs, auto &outputs) {
+    if (inputs.front().n_past >= 40 && waiting.empty()) {
+      for (const char c : std::string("BC")) {
+        InferenceRequest next;
+        next.model = "local";
+        next.prompt = std::string(1, c);
+        next.max_tokens = 2;
+        waiting.push_back(f.scheduler->Generate(std::move(next)));
+      }
+    } else if (!waiting.empty() && inputs.front().n_past == 0) {
+      if (inputs.size() == 2 && outputs.size() == 2) {
+        ++batches;
+        if (missing_output)
+          outputs.pop_back();
+        else
+          outputs.back().ok = false;
+      } else {
+        replayed += static_cast<char>(inputs.front().tokens.front());
+      }
+    }
+  };
+  InferenceRequest req;
+  req.model = "local";
+  req.prompt = "A";
+  req.max_tokens = 8;
+  auto first = f.scheduler->Generate(std::move(req));
+  REQUIRE(first.wait_for(2s) == std::future_status::ready);
+  REQUIRE(first.get().completion == "xxxxxxxx");
+  REQUIRE(waiting.size() == 2);
+  for (auto &reply : waiting) {
+    REQUIRE(reply.wait_for(2s) == std::future_status::ready);
+    CHECK(reply.get().completion == "xx");
+  }
+  const auto metrics = f.metrics.RenderPrometheus();
+  CHECK(metrics.find("inferflux_scheduler_refill_prefill_batches_total 1\n") !=
+        std::string::npos);
+  CHECK(metrics.find("inferflux_scheduler_refill_prefill_rows_total 2\n") !=
+        std::string::npos);
+  CHECK(metrics.find("inferflux_scheduler_refill_prefill_retries_total " +
+                     std::to_string(missing_output ? 2 : 1) + "\n") !=
+        std::string::npos);
+  CHECK(batches == 1);
+  CHECK(replayed == (missing_output ? "BC" : "C"));
+  CHECK(f.backend->position_violations == 0);
+  CHECK(f.scheduler->SlotManager()->GetUsedSlotCount() == 0);
+  CHECK(f.cache->NumFreeBlocks() == 32);
+}
+
+TEST_CASE("Batched refill charges only the replayed suffix against the cap",
+          "[scheduler][decode_refill][batched_refill]") {
+  using namespace std::chrono_literals;
+  const bool copy_fails = GENERATE(false, true);
+  std::vector<std::future<InferenceResult>> waiting;
+  std::vector<int> sizes;
+  LocalBatchFixture f(true, 0, true, 16384, 1, 0, 4, false, 0, true);
+  f.backend->token_cap = 41;
+  auto submit = [&](const std::string &prompt, int tokens) {
+    InferenceRequest req;
+    req.model = "local";
+    req.prompt = prompt;
+    req.max_tokens = tokens;
+    return f.scheduler->Generate(std::move(req));
+  };
+  auto seed = submit("seed", 1);
+  REQUIRE(seed.wait_for(2s) == std::future_status::ready);
+  REQUIRE(seed.get().completion == "x");
+  REQUIRE(f.prefix->LiveSequences() == 1);
+  f.backend->hybrid_trim_fails = copy_fails;
+  f.backend->on_step = [&](const auto &inputs) {
+    if (inputs.front().n_past >= 40 && waiting.empty()) {
+      waiting.push_back(submit("seed", 2));
+      waiting.push_back(submit("new", 2));
+    } else if (inputs.size() == 2 && inputs.front().n_past < 40) {
+      for (const auto &in : inputs)
+        sizes.push_back(static_cast<int>(in.tokens.size()));
+    }
+  };
+  auto original = submit("long", 10);
+  REQUIRE(original.wait_for(2s) == std::future_status::ready);
+  REQUIRE(original.get().completion_tokens == 10);
+  REQUIRE(waiting.size() == 2);
+  for (int i = 0; i < 2; ++i) {
+    REQUIRE(waiting[i].wait_for(2s) == std::future_status::ready);
+    auto answer = waiting[i].get();
+    CHECK(answer.completion == "xx");
+    CHECK(answer.cached_prompt_tokens == (i == 0 && !copy_fails ? 39 : 0));
+  }
+  CHECK(sizes == (copy_fails ? std::vector<int>{} : std::vector<int>{1, 40}));
+  CHECK(f.backend->position_violations == 0);
+  while (f.prefix->LiveSequences() > 0)
+    REQUIRE(f.prefix->EvictOneSequence());
+  CHECK(f.scheduler->SlotManager()->GetUsedSlotCount() == 0);
+  CHECK(f.cache->NumFreeBlocks() == 32);
 }

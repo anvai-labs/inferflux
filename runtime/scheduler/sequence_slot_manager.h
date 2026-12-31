@@ -6,9 +6,11 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace inferflux {
+class BackendInterface;
 namespace scheduler {
 
 /**
@@ -117,8 +119,14 @@ public:
    * @param request_id Request ID for tracking
    * @return Lease if available, nullopt if all slots in use
    */
-  std::optional<SequenceLease> AcquireLease(int64_t request_id,
-                                            int sequence_capacity = 0);
+  std::optional<SequenceLease>
+  AcquireLease(int64_t request_id, int sequence_capacity = 0,
+               const BackendInterface *backend = nullptr);
+
+  // Standalone generation writes slot zero only on its own backend.
+  // Serialize with phased admissions and other writers on that backend.
+  bool TryBeginStandalone(const BackendInterface *backend);
+  void EndStandalone(const BackendInterface *backend);
 
   /**
    * @brief Acquire a slot for a request
@@ -241,6 +249,12 @@ public:
   bool RestoreLease(const SequenceLease &lease, int64_t request_id,
                     int sequence_id, int token_count);
 
+  // A completed radix donor may become the requesting sequence when no
+  // other slot is available. Rebinding invalidates the old generation.
+  std::optional<SequenceLease> RebindCompletedIfFull(const SequenceLease &donor,
+                                                     int64_t request_id,
+                                                     int sequence_capacity);
+
   /**
    * @brief Set maximum slot count (requires reinitialization)
    * @param max_slots New maximum slot count
@@ -287,6 +301,9 @@ public:
 private:
   mutable std::shared_mutex mutex_;
   std::vector<SequenceSlot> slots_;
+  // Identity only. An unknown phased owner blocks every standalone writer.
+  const BackendInterface *zero_owner_{nullptr};
+  std::unordered_set<const BackendInterface *> standalone_;
   size_t max_slots_;
   std::chrono::milliseconds idle_timeout_{300000}; // 5 minutes default
 
@@ -294,7 +311,9 @@ private:
    * @brief Find available slot
    * @return Slot ID if found, nullopt if all slots in use
    */
-  std::optional<int> FindFreeSlot(int sequence_capacity);
+  std::optional<int> FindFreeSlot(int sequence_capacity,
+                                  const BackendInterface *backend);
+  SequenceLease BindSlotLocked(int slot_id, int64_t request_id);
   SequenceSlot *
   LockAndValidateLease(const SequenceLease &lease,
                        std::initializer_list<SequenceState> accepted,

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(InferFlux VERSION 0.6.1 LANGUAGES CXX)
+project(InferFlux VERSION 0.7.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 
@@ -51,6 +51,7 @@ add_library(inferflux_core STATIC
   runtime/backends/cpu/llama_cpp_backend.h
   runtime/backends/llama/llama_device_placement.cpp
   runtime/backends/llama/llama_cpp_backend.cpp
+  runtime/backends/llama/llama_context_config.h
   runtime/backends/llama/llama_cpp_backend.h
   runtime/backends/native/native_inference_runtime.h
   runtime/backends/cuda/native/dispatch_operator_health.cpp
@@ -116,6 +117,7 @@ add_library(inferflux_core STATIC
   runtime/prefix_cache/prefix_cache.cpp
   runtime/prefix_cache/prefix_cache.h
   runtime/prefix_cache/radix_prefix_cache.cpp
+  runtime/prefix_cache/prompt_checkpoint.cpp
   runtime/prefix_cache/radix_prefix_cache.h
   model/tokenizer/simple_tokenizer.cpp
   model/tokenizer/simple_tokenizer.h
@@ -194,7 +196,7 @@ add_library(inferflux_core STATIC
   runtime/multimodal/image_preprocessor.cpp
   runtime/multimodal/image_preprocessor.h
   external/llama.cpp/common/json-schema-to-grammar.cpp
-  # llama.cpp 0.7: schema-to-grammar now builds on common_json (methods in
+  # Schema-to-grammar builds on common_json (methods in
   # common/json.cpp), common_chat_schema (common/json-schema.cpp), the shared
   # common_trie (common/trie.cpp) and the unicode codepoint helpers
   # (common/unicode.cpp).
@@ -441,6 +443,11 @@ if(ENABLE_ROCM)
     target_compile_definitions(inferflux_core PUBLIC INFERFLUX_HAS_ROCM=1)
     target_link_libraries(inferflux_core PUBLIC hip::host roc::rocblas roc::hipblas)
 
+    # Isolate HIP shutdown diagnostics from the inference runtime.
+    add_executable(inferflux_hip_teardown_probe EXCLUDE_FROM_ALL
+      tests/tools/hip_teardown_probe.cpp)
+    target_link_libraries(inferflux_hip_teardown_probe PRIVATE hip::host)
+
     # Add ROCm backend sources
     target_sources(inferflux_core PRIVATE
       runtime/backends/rocm/rocm_backend.cpp
@@ -536,6 +543,11 @@ endif()
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_MTMD ${ENABLE_MTMD} CACHE BOOL "" FORCE)
+if(ENABLE_MTMD)
+  # Image inputs do not require the optional FFmpeg subprocess decoder.
+  set(MTMD_VIDEO OFF CACHE BOOL "Enable the libmtmd FFmpeg video decoder")
+endif()
 # Workaround: llama.cpp ggml-cuda CUDA host compiler version detection can fail
 # in WSL2, causing ggml_get_flags() to receive empty CCVER argument.
 # Disable ggml compiler warnings flags to skip the problematic detection path.
@@ -551,6 +563,25 @@ if(ENABLE_CUDA AND CUDAToolkit_FOUND AND ENABLE_ROCM AND GGML_HIP)
   set(BUILD_SHARED_LIBS ON CACHE BOOL "Required by GGML_BACKEND_DL" FORCE)
 endif()
 add_subdirectory(external/llama.cpp EXCLUDE_FROM_ALL)
+
+# ROCm 7.2.0 fails to compile this Flash Attention specialization at -O3
+# on gfx1201 (invalid V_CMP_NE_U32_e32 register class). The LLVM version
+# alone cannot distinguish the affected compiler from the tested 7.2.1 build.
+if(TARGET ggml-hip AND CMAKE_HIP_COMPILER)
+  get_target_property(_hip_archs ggml-hip HIP_ARCHITECTURES)
+  if(_hip_archs MATCHES "(^|;)gfx1201(:[^;]+)?(;|$)")
+    execute_process(COMMAND "${CMAKE_HIP_COMPILER}" --version
+                    OUTPUT_VARIABLE _hip_banner RESULT_VARIABLE _hip_result)
+    if(_hip_result EQUAL 0 AND _hip_banner MATCHES "roc-7[.]2[.]0([ \n]|$)")
+      message(STATUS "ROCm 7.2.0 gfx1201: using -O2 for the FP16 64x1 Flash Attention unit in Release")
+      set_property(SOURCE
+        "${CMAKE_CURRENT_SOURCE_DIR}/external/llama.cpp/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_64-ncols2_1.cu"
+        TARGET_DIRECTORY ggml-hip APPEND PROPERTY COMPILE_OPTIONS
+        "$<$<CONFIG:Release>:-O2>")
+    endif()
+  endif()
+endif()
+
 if(GGML_BACKEND_DL)
   foreach(_backend IN LISTS GGML_AVAILABLE_BACKENDS)
     if(TARGET ${_backend})
@@ -584,39 +615,9 @@ target_link_libraries(inferflux_core PUBLIC ${CMAKE_DL_LIBS})
 
 # §2.2 Multimodal support via libmtmd (ENABLE_MTMD=OFF by default)
 if(ENABLE_MTMD)
-  set(MTMD_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/external/llama.cpp/tools/mtmd)
-  target_sources(inferflux_core PRIVATE
-    ${MTMD_SRC_DIR}/mtmd.cpp
-    ${MTMD_SRC_DIR}/mtmd-audio.cpp
-    ${MTMD_SRC_DIR}/mtmd-helper.cpp
-    ${MTMD_SRC_DIR}/clip.cpp
-    ${MTMD_SRC_DIR}/models/cogvlm.cpp
-    ${MTMD_SRC_DIR}/models/conformer.cpp
-    ${MTMD_SRC_DIR}/models/glm4v.cpp
-    ${MTMD_SRC_DIR}/models/internvl.cpp
-    ${MTMD_SRC_DIR}/models/kimivl.cpp
-    ${MTMD_SRC_DIR}/models/kimik25.cpp
-    ${MTMD_SRC_DIR}/models/nemotron-v2-vl.cpp
-    ${MTMD_SRC_DIR}/models/llama4.cpp
-    ${MTMD_SRC_DIR}/models/llava.cpp
-    ${MTMD_SRC_DIR}/models/minicpmv.cpp
-    ${MTMD_SRC_DIR}/models/paddleocr.cpp
-    ${MTMD_SRC_DIR}/models/pixtral.cpp
-    ${MTMD_SRC_DIR}/models/qwen2vl.cpp
-    ${MTMD_SRC_DIR}/models/qwen3vl.cpp
-    ${MTMD_SRC_DIR}/models/siglip.cpp
-    ${MTMD_SRC_DIR}/models/whisper-enc.cpp
-    ${MTMD_SRC_DIR}/models/mobilenetv5.cpp
-    ${MTMD_SRC_DIR}/models/youtuvl.cpp
-  )
-  target_include_directories(inferflux_core PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/external/llama.cpp/tools/mtmd
-    ${CMAKE_CURRENT_SOURCE_DIR}/external/llama.cpp/tools
-  )
+  # The pinned upstream target owns the model source list and decoder dependencies.
+  target_link_libraries(inferflux_core PUBLIC mtmd)
   target_compile_definitions(inferflux_core PUBLIC INFERFLUX_HAS_MTMD=1)
-  if(NOT MSVC)
-    target_compile_options(inferflux_core PRIVATE -Wno-cast-qual)
-  endif()
   message(STATUS "ENABLE_MTMD=ON — libmtmd vision support enabled")
 else()
   message(STATUS "ENABLE_MTMD=OFF — multimodal support disabled (pass -DENABLE_MTMD=ON to enable)")
@@ -765,6 +766,7 @@ add_executable(inferflux_tests
   tests/unit/test_http_closed_peer.cpp
   tests/unit/test_incremental_utf8.cpp
   tests/unit/test_scheduler.cpp
+  tests/unit/test_prompt_checkpoint.cpp
   tests/unit/test_batch_selection_policy.cpp
   tests/unit/test_session_handle_manager.cpp
   tests/unit/test_sequence_slot_manager.cpp
@@ -1233,6 +1235,11 @@ endif()
 if(Python3_Interpreter_FOUND)
   add_test(NAME ModelLoadSpecStartupTests
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/integration/model_load_spec_startup_test.py $<TARGET_FILE:inferfluxd>)
+  add_test(NAME StartupModelUnloadTests
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/integration/startup_model_unload_test.py)
+  set_tests_properties(StartupModelUnloadTests PROPERTIES
+    ENVIRONMENT "INFERFLUX_SERVER_BIN=$<TARGET_FILE:inferfluxd>"
+    TIMEOUT 120 LABELS "model_registry;integration")
   add_test(NAME DualGpuAcceptanceContractTests
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/integration/dual_gpu_acceptance_test.py)
 
@@ -1368,7 +1375,7 @@ if(Python3_Interpreter_FOUND)
             StubIntegrationTests.test_inferctl_admin_cache_rejects_multiple_operations
             StubIntegrationTests.test_inferctl_admin_cache_tokens_requires_warm
             StubIntegrationTests.test_inferctl_admin_cache_warm_requires_tokens
-            StubIntegrationTests.test_inferctl_admin_cache_warm_requires_completion
+            StubIntegrationTests.test_inferctl_admin_cache_warm_tokens_only
             StubIntegrationTests.test_inferctl_admin_cache_completion_tokens_requires_integer
             StubIntegrationTests.test_inferctl_admin_cache_status_auth_failure
             StubIntegrationTests.test_inferctl_admin_api_keys_rejects_multiple_operations
@@ -1433,6 +1440,20 @@ if(Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE}
                    tests/integration/benchmark_response_classifier_test.py)
   set_tests_properties(IntegrationBenchmarkResponseClassifier PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    TIMEOUT 30)
+
+  add_test(NAME IntegrationLocalServingBenchmark
+           COMMAND ${Python3_EXECUTABLE}
+                   tests/integration/local_serving_benchmark_test.py)
+  set_tests_properties(IntegrationLocalServingBenchmark PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    TIMEOUT 30)
+
+  add_test(NAME IntegrationCacheAnswerGate
+           COMMAND ${Python3_EXECUTABLE}
+                   tests/integration/cache_answer_gate_test.py)
+  set_tests_properties(IntegrationCacheAnswerGate PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     TIMEOUT 30)
 

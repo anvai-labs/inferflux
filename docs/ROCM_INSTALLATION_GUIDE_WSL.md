@@ -478,6 +478,63 @@ export HSA_OVERRIDE_GFX_VERSION=12.0.0
 
 ## Troubleshooting
 
+### Flash Attention build on gfx1201
+
+InferFlux pins llama.cpp v1.3.0 at `f1abd29`. On the Radeon AI PRO
+R9700, the ROCm 7.2.0 HIP compiler rejected one FP16 specialization at
+`-O3` with an incorrect register class for `V_CMP_NE_U32_e32`.
+In Release builds targeting `gfx1201`, CMake checks the HIP compiler
+banner for `roc-7.2.0` and appends `-O2` to that file alone in
+`ggml-hip`. Flash Attention stays enabled. CUDA and other HIP files
+keep their original flags.
+
+To verify a build, configure with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`
+and inspect the last optimization flag for
+`fattn-mma-f16-instance-f16-f16-ncols1_64-ncols2_1.cu` in
+`compile_commands.json`. The ROCm 7.2.1 compiler passed an isolated
+`-O3` compile of this file. That probe used 7.2.0 headers and does
+not qualify a complete ROCm 7.2.1 installation. When changing compilers,
+start with a fresh build directory.
+
+### HIP stream shutdown warning
+
+On a Radeon AI PRO R9700 with ROCm 7.2 under WSL2, some processes
+printed the following message at shutdown and exited with status zero.
+
+```text
+Warning: Resource leak detected by SharedSignalPool, 2 Signals leaked.
+```
+
+To check whether this requires inference, build the optional diagnostic
+in a ROCm-enabled build tree. It links directly to HIP and does not load
+InferFlux, llama.cpp or model weights. Each invocation runs in a fresh
+process on HIP device 0.
+
+```sh
+cmake --build build-rocm --target inferflux_hip_teardown_probe
+for mode in enumerate memory stream work repeat; do
+  for run in 1 2 3; do
+    echo "$mode $run"
+    ./build-rocm/inferflux_hip_teardown_probe "$mode" || exit 1
+  done
+done
+```
+
+| Mode | HIP operations after enumeration | Signals reported per process, three runs |
+|---|---|---|
+| `enumerate` | None | 0 / 0 / 0 |
+| `memory` | Allocate and free 4 KiB | 0 / 0 / 0 |
+| `stream` | Create and destroy one stream | 2 / 2 / 2 |
+| `work` | Create a stream, allocate and fill 4 KiB, synchronize and release both resources | 2 / 2 / 2 |
+| `repeat` | Repeat the work cycle 100 times | 2 / 2 / 2 |
+
+All 15 processes exited successfully. Each non-enumeration mode also
+synchronized the device before exit. Stream creation and destruction
+alone reproduced the warning on this host. The count stayed at two
+after 100 cycles. This isolates a reproduction outside InferFlux. It
+does not identify the faulty component or establish long-running memory
+stability. Keep the warning visible when comparing driver or runtime versions.
+
 ### `rocminfo` shows "ROCk module is NOT loaded"
 
 This warning appears because the `amdgpu` kernel module isn't loaded in WSL2.

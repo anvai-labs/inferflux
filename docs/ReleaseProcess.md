@@ -35,8 +35,9 @@ flowchart LR
 Prepare the release branch from the agreed develop revision before candidate CI. Record its
 source SHA and independent review, then promote through the protected branch workflow.
 Rebasing or adding runtime fixes invalidates earlier exact-revision evidence for promotion.
-The current [v0.6.1 candidate record](releases/v0.6.1.md) tracks the dedup-round-7
-maintenance release; the [v0.6.0 record](releases/v0.6.0.md) documents the published
+The [v0.7.0 upgrade guide](releases/v0.7.0.md) covers bounded scheduler growth,
+prompt reuse and llama.cpp v1.3.0. The [v0.6.1 record](releases/v0.6.1.md) tracks
+the dedup-round-7 maintenance release. The [v0.6.0 record](releases/v0.6.0.md) documents the published
 KV-reuse and llama.cpp-v0.7.0 feature release; the [v0.5.3 record](releases/v0.5.3.md)
 documents the published ROCr spin-thread maintenance release; the [v0.5.2 record](releases/v0.5.2.md) documents the published
 scheduler-accounting maintenance release and the [v0.5.1 candidate record](releases/v0.5.1.md)
@@ -132,12 +133,12 @@ flowchart TD
 | Trusted accelerator evidence | `Dual-GPU gate result` for the promoted SHA |
 | API + CLI docs consistency | covered by docs gate |
 
-### GPU gate exception
+### GPU gate outage
 
-A failed GPU assertion is never waived. If runner infrastructure is unavailable,
-a repository administrator may record one release exception linked to an
-incident, expiring within 24 hours. The release notes must omit accelerator
-support claims, and the exact tag SHA must pass the gate before the next release.
+If the runner is unavailable, pause promotion and follow the
+[recovery procedure](GPU_CI_BOOTSTRAP.md#wsl-listener-lifecycle). Rerun the
+full GPU workflow on the promoted main commit and verify both runtime
+jobs, the aggregate and the artifacts before tagging.
 
 ## 5) Pre-Tag Checklist
 

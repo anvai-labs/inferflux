@@ -1,4 +1,5 @@
 #include "runtime/backends/common/backend_interface.h"
+#include "runtime/backends/llama/llama_cpp_backend.h"
 #include "runtime/kv_cache/paged_kv_cache.h"
 #include "runtime/prefix_cache/radix_prefix_cache.h"
 
@@ -31,6 +32,120 @@ TEST_CASE("Radix donations release all blocks after a shared edge splits",
   REQUIRE(cache.EvictOneSequence());
   REQUIRE(cache.EvictOneSequence());
   REQUIRE(pages->NumFreeBlocks() == 32);
+}
+
+TEST_CASE("Radix transfer leaves the exact donor's references with the caller",
+          "[radix_cache][prefix_transfer]") {
+  auto pages = std::make_shared<PagedKVCache>(
+      8, 1024, PagedKVCache::EvictionPolicy::kLRU);
+  int evictions = 0;
+  RadixPrefixCache cache(
+      pages, [&](int, std::shared_ptr<BackendInterface>) { ++evictions; });
+  auto backend = std::make_shared<LlamaCppBackend>();
+  auto other = std::make_shared<LlamaCppBackend>();
+  const auto blocks = pages->ReserveBlocks(4);
+  const auto child = pages->ReserveBlocks(4);
+  REQUIRE(cache.Insert({1, 2}, blocks, 5, backend, 42));
+  REQUIRE(cache.Insert({1, 2, 3}, child, 6, backend));
+  int attempts = 0;
+  const auto claim = [&](uint64_t generation) {
+    ++attempts;
+    return generation == 42;
+  };
+  CHECK_FALSE(cache.TransferExact({1}, backend.get(), 5, blocks, claim));
+  CHECK_FALSE(cache.TransferExact({1, 2}, backend.get(), 6, blocks, claim));
+  CHECK_FALSE(cache.TransferExact({1, 2}, backend.get(), 5, child, claim));
+  CHECK_FALSE(cache.TransferExact({1, 2, 3}, backend.get(), 6, child, claim));
+  CHECK_FALSE(cache.TransferExact({1, 2}, other.get(), 5, blocks, claim));
+  CHECK(attempts == 0);
+  CHECK_FALSE(cache.TransferExact({1, 2}, backend.get(), 5, blocks,
+                                  [](uint64_t) { return false; }));
+  REQUIRE(cache.LiveSequences() == 2);
+  REQUIRE(cache.TransferExact({1, 2}, backend.get(), 5, blocks, claim));
+  CHECK_FALSE(cache.TransferExact({1, 2}, backend.get(), 5, blocks, claim));
+  CHECK(attempts == 1);
+  CHECK(evictions == 0);
+  CHECK(cache.LiveSequences() == 1);
+  CHECK(pages->NumFreeBlocks() == 0);
+  RadixLookupResult lookup;
+  CHECK_FALSE(cache.Lookup({1, 2}, backend.get(), &lookup));
+  REQUIRE(cache.Lookup({1, 2, 3}, backend.get(), &lookup));
+  CHECK(lookup.sequence_id == 6);
+  REQUIRE(cache.EvictOneSequence());
+  CHECK(evictions == 1);
+  CHECK(pages->NumFreeBlocks() == 4);
+  pages->ReleaseBlocksRef(blocks);
+  CHECK(pages->NumFreeBlocks() == 8);
+}
+
+TEST_CASE("Administrative cache warming cannot adopt pages or retire a donor",
+          "[radix_cache][prefix_isolation]") {
+  auto pages = std::make_shared<PagedKVCache>(
+      8, 1024, PagedKVCache::EvictionPolicy::kLRU);
+  auto backend = std::make_shared<LlamaCppBackend>();
+  RadixPrefixCache cache(pages, nullptr, RadixPrefixCacheLimits{1, 1});
+  const auto blocks = pages->ReserveBlocks(4);
+  REQUIRE(cache.Insert({1}, {}, -1, nullptr));
+  RadixLookupResult lookup;
+  CHECK_FALSE(cache.Lookup({1}, backend.get(), &lookup));
+  CHECK(lookup.block_table.empty());
+  CHECK(cache.LiveSequences() == 0);
+  REQUIRE(cache.Insert({1}, blocks, -1, nullptr));
+  REQUIRE(cache.Insert({1}, blocks, -1, nullptr));
+  REQUIRE(cache.Insert({2}, blocks, 0, backend));
+  CHECK(pages->NumFreeBlocks() == 4);
+  CHECK_FALSE(cache.Insert({2}, blocks, -1, nullptr));
+  CHECK_FALSE(cache.Insert({3}, blocks, -1, nullptr));
+  CHECK_FALSE(cache.Insert({2}, {}, -1, nullptr));
+  CHECK_FALSE(cache.Insert({3}, {}, -1, nullptr));
+  REQUIRE(cache.Lookup({2}, backend.get(), &lookup));
+  CHECK(lookup.sequence_id == 0);
+  CHECK(lookup.block_table == blocks);
+  CHECK(cache.LiveSequences() == 1);
+  REQUIRE(cache.EvictOneSequence());
+  CHECK(pages->NumFreeBlocks() == 8);
+}
+
+TEST_CASE("Warming a shorter prefix respects radix node capacity",
+          "[radix_cache][prefix_isolation]") {
+  RadixPrefixCache cache(nullptr, nullptr, RadixPrefixCacheLimits{1, 1});
+  REQUIRE(cache.Insert({1, 2, 3}, {}, -1, nullptr));
+  REQUIRE(cache.Insert({1, 2}, {}, -1, nullptr));
+  REQUIRE(cache.Insert({1}, {}, -1, nullptr));
+  CHECK(cache.Size() == 1);
+}
+
+TEST_CASE("Donating to warmed prefixes respects the live sequence limit",
+          "[radix_cache][prefix_isolation]") {
+  RadixPrefixCache cache(nullptr, nullptr, RadixPrefixCacheLimits{4, 1});
+  REQUIRE(cache.Insert({1}, {}, -1, nullptr));
+  REQUIRE(cache.Insert({2}, {}, -1, nullptr));
+  REQUIRE(cache.Insert({1}, {3}, 0, nullptr));
+  REQUIRE(cache.Insert({2}, {4}, 1, nullptr));
+  CHECK(cache.LiveSequences() == 1);
+  RadixLookupResult lookup;
+  CHECK_FALSE(cache.Lookup({1}, nullptr, &lookup));
+  REQUIRE(cache.Lookup({2}, nullptr, &lookup));
+  CHECK(lookup.sequence_id == 1);
+}
+
+TEST_CASE("Prefix lookup and transfer both require matching subject",
+          "[radix_cache][prefix_isolation]") {
+  auto backend = std::make_shared<LlamaCppBackend>();
+  RadixPrefixCache cache(nullptr, nullptr);
+  REQUIRE(cache.Insert({1, 2}, {3}, 0, backend, 9, "tom"));
+  REQUIRE(cache.Insert({1, 2, 3}, {4}, 1, backend, 8, "sam"));
+  RadixLookupResult lookup;
+  CHECK_FALSE(cache.Lookup({1, 2}, backend.get(), &lookup, "sam"));
+  CHECK_FALSE(cache.Lookup({1, 2}, backend.get(), &lookup));
+  REQUIRE(cache.Lookup({1, 2, 3}, backend.get(), &lookup, "sam"));
+  REQUIRE(lookup.sequence_id == 1);
+  CHECK_FALSE(cache.TransferExact(
+      {1, 2, 3}, backend.get(), 1, {4}, [](uint64_t) { return true; }, "tom"));
+  CHECK(cache.LiveSequences() == 2);
+  cache.EvictSequence(backend.get(), 0);
+  CHECK(cache.LiveSequences() == 1);
+  REQUIRE(cache.Lookup({1, 2, 3}, backend.get(), &lookup, "sam"));
 }
 
 TEST_CASE("RadixPrefixCache: miss on empty cache", "[radix_cache]") {
