@@ -1456,6 +1456,13 @@ if(Python3_Interpreter_FOUND)
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     TIMEOUT 30)
 
+  add_test(NAME IntegrationCacheAnswerGate
+           COMMAND ${Python3_EXECUTABLE}
+                   tests/integration/cache_answer_gate_test.py)
+  set_tests_properties(IntegrationCacheAnswerGate PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    TIMEOUT 30)
+
   add_test(NAME IntegrationBenchmarkHarnessDefaults
            COMMAND ${Python3_EXECUTABLE}
                    tests/integration/benchmark_harness_defaults_test.py)
