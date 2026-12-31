@@ -22,36 +22,27 @@ flowchart LR
 
 ## Measured results
 
-All numbers are greedy decode throughput measured on the hardware listed,
-same model file and battery per comparison. Reproduce with the
-[multi-backend harness](benchmarks.md#multi-backend-harness-reference); methodology and
-run-to-run variance notes in [benchmarks](benchmarks.md).
+On the R9700 at eight clients, short Qwen4 requests averaged **164.39
+output tokens/s** on InferFlux, 65.62 on Ollama and 59.77 on llama-server.
+Disabling llama-server's RAM prompt cache and checkpoints raised it to
+176.40. The optimized InferFlux build used 339 MiB less dedicated GPU
+memory than its predecessor in this test. On the 1,024-token Qwen4
+workload, InferFlux led at 45.21 tokens/s compared with 37.06 for the
+faster llama-server configuration. See [host page sizing](CONFIG_REFERENCE.md#kv-cache)
+for the admission limits behind these measurements.
 
-### AMD Radeon AI PRO R9700 (gfx1201, 32 GB, ROCm 7.2) — Sep 13 2026
+The [December comparison](LOCAL_SERVING.md) covers Qwen4 on AMD and
+Qwen2.5 and TinyLlama on AMD and NVIDIA. It reports latency, memory
+and throughput for short, 256-token and 1,024-token inputs, with separate
+mixed tasks and native CUDA results. A [later verification](LOCAL_SERVING.md#timed-verification-after-the-token-fixes)
+on the corrected InferFlux build includes four- and eight-client rates
+and memory usage for each provider.
 
-Qwen2.5-3B Q4_K_M and four production-class models, 48×256-token battery,
-16 concurrent, vs a stock llama.cpp server built from the same pinned
-source:
+The [September benchmarks](benchmarks.md) cover the older 16-client
+R9700 sweep and RTX 4000 Ada results. Workloads, models and backends
+differ between campaigns.
 
-| Model | Stock llama.cpp | InferFlux | Delta |
-|---|---:|---:|---|
-| Qwen2.5-3B Q4_K_M (dense) | 992 tok/s | 1067 tok/s | **+8%** |
-| LFM2.5-8B-A1B Q4_K_M (hybrid MoE) | 861 tok/s | 1089 tok/s | **+26%** |
-| gpt-oss-20b MXFP4 (MoE) | 598 tok/s | 710 tok/s | **+19%** |
-| Qwen3-30B-A3B Q4_K_M (MoE) | 498 tok/s | 750 tok/s | **+51%** |
-| Qwen3-14B Q4_K_M (dense) | 391 tok/s | 388 tok/s | parity |
-
-Single-request streaming TTFT under the production config: ~170 ms.
-
-### NVIDIA RTX 4000 Ada (20 GB, CUDA 12.x) — Qwen2.5-3B Q4_K_M
-
-Native first-party CUDA kernels vs the llama.cpp wrapper and local
-competitors: see [Competitive Positioning](COMPETITIVE_POSITIONING.md) for
-the full dated tables (native leads llama.cpp up to 1.56× at c=16 on the
-32×64-token workload; vLLM/SGLang retain a safetensors decode lead that is
-tracked as the open performance target).
-
-## What the scheduler adds over a raw model server
+## Scheduling and operations
 
 - Continuous batching with priority/age, LPM, and throughput-balanced
   selection, chunked prefill, and wave-gathering admission
@@ -66,6 +57,7 @@ tracked as the open performance target).
 | Goal | Start here |
 |---|---|
 | Run it locally | [Quickstart](Quickstart.md) |
+| Reuse the dashboard from a C desktop app | [Desktop integration](DESKTOP_INTEGRATION.md) |
 | Serve on an AMD GPU | [ROCm on WSL2](ROCM_INSTALLATION_GUIDE_WSL.md) |
 | Configure everything | [Configuration Reference](CONFIG_REFERENCE.md) |
 | Understand the architecture | [Architecture](Architecture.md) |

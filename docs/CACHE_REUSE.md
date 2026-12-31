@@ -28,6 +28,13 @@ requests and accepted prefill extent. On an exact prefix hit, one input token is
 replayed to refresh logits and is counted as fresh input. Failed copies and
 full-prefill recovery report zero reused tokens.
 
+When a multi-request batch fills the sequence pool, a cold request that had
+to evict a donor releases its own slot on completion. This avoids immediately
+repopulating every slot with unrelated prefixes. A later batch can seed the
+cache again. Single requests and successful lookup candidates keep their
+normal admission policy. A cancelled request skips global prefix donation.
+The scheduler warns about slot exhaustion only if reclamation fails.
+
 Use the [bounded replay procedure](planning/CACHE_REPLAY_2026-09-18.md) to preserve
 warm/cold provenance. Do not clear a shared cache or change a serving model to
 force a cold sample. A direct call can warm a later gateway call, so label that

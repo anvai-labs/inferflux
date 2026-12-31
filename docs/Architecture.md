@@ -1,7 +1,7 @@
 # InferFlux Architecture
 
 **Status:** Canonical (OSS)  
-**Snapshot date:** March 9, 2026
+**Local scheduling update** · December 31, 2026
 
 ## 1) One-Screen Runtime Map
 
@@ -68,6 +68,192 @@ sequenceDiagram
 | Decode-worker mode | Optional for split prefill/decode deployments |
 | Cancellation/streaming | Request-scoped cancellation and SSE token callbacks are preserved through decode |
 
+### Local phased completion
+
+When requests have different output lengths, a short response can finish
+while other sequences still need decode steps. In the local synchronous
+path, the scheduler can reuse the vacant slot before the group finishes.
+The diagram follows a single group with optional decode refill.
+
+```mermaid
+flowchart TD
+    Q["Rank requests and check routing"] --> T["Count rendered prompt pages after prefix reuse"]
+    T --> V{"Enough free pages?"}
+    V -->|No| W["Grow within the host limit, then try swapping if needed"]
+    W --> G{"Sequence slot and scheduler pages available?"}
+    V -->|Yes| G
+    G -->|Yes| P["Reserve resources and prefill prompts"]
+    G -->|No| H["Release partial reservations and use individual generation"]
+    P --> D["Run one decode step on the active rows"]
+    D --> F{"Any rows finished?"}
+    F -->|No| D
+    F -->|Yes| R["Deliver results and release completed slots"]
+    R --> L{"Any live rows?"}
+    L -->|No| E["End group and dispatch the next batch"]
+    L -->|Yes| C{"Refill enabled and compatible work queued?"}
+    C -->|No| D
+    C -->|Yes| B["Check token budget and acquire a free slot"]
+    B --> A["Prefill the new prompt and join the group"]
+    A --> D
+    classDef core fill:#e1f3f0,stroke:#146157,color:#113833
+    class D,R,A core
+```
+
+Refill can keep more rows active on uneven requests. A replacement
+prompt also adds prefill time while existing requests wait. Equal-length
+responses can finish together and leave little opportunity for refill.
+See [measured throughput, latency and memory](LOCAL_SERVING.md) for the
+limits of the performance evidence.
+
+Client concurrency and the width of a GPU decode step are separate
+measurements. A request needs a sequence slot and enough logical pages
+to enter phased execution. With eight new 1,024-token prompts, the
+scheduler requests 520 pages before prefix reuse or swapping. With a fixed
+256-page limit we observed individual generation on the llama.cpp providers.
+Check the [page sizing rule](CONFIG_REFERENCE.md#kv-cache) and the
+decode step counters when increasing the prompt length. The
+[TinyLlama controls](LOCAL_SERVING.md#page-budget-controls-on-tinyllama)
+compare individual and phased execution on the same GPUs.
+
+The paged cache checks aggregate demand under a mutex. When a request
+fits within the configured ceiling, the cache extends the page table,
+CLOCK reference bits and host swap handles before returning page IDs.
+Live IDs remain stable. Above the ceiling, the scheduler retains its
+swap and individual generation paths. Extra data buffers are released
+on the last reference. The table can stay large without keeping all
+those buffers allocated. In the [automatic growth experiment](LOCAL_SERVING.md#automatic-page-growth),
+capacity rose from 32 to 153 to 585 pages on both GPUs. At 1,024 tokens
+the extra 65 pages covered one incoming reservation before the scheduler
+retired a retained prefix. All 160 responses matched the fixed-pool runs.
+
+The executor invokes a synchronous result callback with the original request
+index when a sequence finishes its slice. The scheduler accounts for tokens,
+requeues yielded slices and releases or transfers completed leases before
+fulfilling each promise. A short response can reach its caller while a longer
+sequence continues. By default new prompts enter at the next scheduler
+dispatch.
+
+With `runtime.scheduler.decode_refill` enabled, a local group running on
+one backend can admit replacements between decode steps. The executor
+exposes vacant rows only after delivery. The scheduler checks its ranked
+queue without waiting, reserves the live rows' token budget, and prepares
+new prompts through the same routing, prefix lookup and lease acquisition
+path as an initial dispatch. Each replacement starts with fresh token
+and output state. The loop guard applies per request. A group with no
+live rows returns to normal batch accumulation.
+
+When `max_decode_refill_requests` is positive, the scheduler limits new
+admissions to the smallest remaining allowance among all active requests.
+It also respects vacant slot count and the batch token budget. Each
+selected prompt counts against every active request before prefill begins,
+including failed prefill attempts. An empty queue or a skipped admission
+costs nothing. The count belongs to the request and disappears with it
+when a different request takes that slot.
+
+An optional group-wide interval, `min_decode_steps_per_refill`, spaces
+admissions independently of each request's lifetime limit. A positive
+interval allows one replacement after the group completes that many
+decode steps. A mixed step with active decodes counts once. Prompt-only
+steps do not count. The executor stops counting at the interval and
+resets the count only when the scheduler selects a prompt. A queue lock
+miss leaves the group eligible to retry at the next boundary. A new
+group starts at zero. No thread sleeps to enforce this interval.
+
+With `batch_refill_prefill` enabled, synchronous local refills can use a
+standalone multi-prompt backend call. The scheduler first prepares each
+sequence lease and copies any reusable prefix. It groups consecutive rows
+for the same backend while their remaining tokens fit the prefill budget.
+Every row has its own sampling settings, positions and logits. A failed
+row restarts with empty KV and zero reuse credit. If the backend returns
+the wrong number of results, the entire call is replayed individually.
+Initial dispatches, split handoffs and asynchronous lanes retain their
+existing execution paths. The mixed prefill option takes precedence.
+
+The scheduler keeps ownership of each request until delivery. If a
+replacement needs a different backend or its prefill falls back to
+standalone generation, the group drains before that request runs.
+The executor does not interrupt an outstanding backend call.
+
+An opt-in synchronous path defers replacement prompts to the unified
+executor. It clears a cold slot or verifies that the backend can trim a
+copied prefix before using its offset. Each mixed call submits one input
+per active sequence, requests prompt logits only on the last chunk, and
+advances each decode by one step. Further admission waits for the current
+prefills to finish. The configured asynchronous lanes and split handoff
+paths retain their existing behavior.
+
+The ordered vector interface collects results by index. Multi-device tasks
+finish before the scheduler receives their results. During HTTP shutdown,
+scoped registrations let the listener wake pending reads and TLS handshakes.
+Workers retain ownership of the sockets and finish responses already in progress.
+
+For local phased batches, `inferflux_prefill_duration_ms` records the sum
+of scheduler prompt evaluation and recovery time once per batch that runs
+prefill. `inferflux_decode_duration_ms` covers group execution, including
+result delivery and excluding inline replacement admission. Synchronous
+mixed calls count as group execution. Their prompt work is not also
+charged to the standalone prefill timer. With refill
+enabled, one group can span many admission batches. Use client timings
+for individual response latency.
+
+### Completion token accounting
+
+The batched executor counts tokens per active sequence. For individual
+text generation and resumed decode the backend returns its count to
+the caller alongside the text. This keeps usage, scheduler charges and
+the remaining budget consistent when adjacent pieces merge or split
+during re-tokenization. Direct and phased paths compare the cumulative
+count across all fairness slices with the original `max_tokens` limit
+to report `length`. An early stop below the limit reports `stop`.
+The executor can still estimate usage for providers that omit the count.
+See the [backend contract](BACKEND_DEVELOPMENT.md#counting-tokens-in-direct-generation)
+and [GPU replay](LOCAL_SERVING.md#direct-generation-token-counts).
+
+### Generation memory in the llama.cpp providers
+
+Prompt processing and sampling have different capacity requirements.
+A batch of 512 prompt tokens across eight slots needs up to eight
+vocabulary rows when only the last position of each sequence requests
+logits. The generation context sets `n_outputs_max = n_seq_max` and
+`n_outputs_max_per_seq = 1`. The backend checks the row count before
+submitting either a unified batch or a batched decode step. Separate
+embedding contexts retain their own output policy.
+
+```mermaid
+flowchart LR
+    P["512 prompt tokens"] --> F["Prefill across 8 sequences"]
+    F --> KV["KV state for every position"]
+    F --> L["Logits for 8 final positions"]
+    L --> S["Sample up to 8 next tokens"]
+    S --> D["Batched decode"]
+    KV --> D
+```
+
+The cap reduces the worst-case compute graph reservation. The model
+weights, KV precision, context and prompt batch size stay unchanged.
+The effect depends on vocabulary size and the other buffers needed by
+the model. The [local serving results](LOCAL_SERVING.md) distinguish
+llama.cpp's compute buffer from sampled adapter memory. Native CUDA
+allocates its own workspaces and weight layouts.
+
+On the [R9700 Qwen4 run](LOCAL_SERVING.md#what-changed-in-memory), the
+compute buffer fell from 511.95 to 173.19 MiB. The two GPU KV buffers
+still used 320 and 80 MiB, and recurrent state used 504.75 MiB. At eight
+clients the sampled dedicated memory peak above idle fell by 339 MiB.
+The same output limit saved about 232 MiB of compute space on Qwen2.5
+and 30 MiB on TinyLlama. This change targets temporary computation.
+Sequence capacity still depends on the allocated KV and recurrent state.
+
+The startup advisor estimates capacity independently. For a verified
+single dense Llama or Qwen2 model with uniform F16 attention, the KV
+estimate per slot is
+`2 × tokens per slot × layers × KV heads × head width × 2 bytes`.
+The factors of two represent keys plus values and the F16 scalar width.
+The tested Qwen2.5 model uses 72 MiB per slot and TinyLlama uses 44 MiB
+at 2,048 tokens. A hybrid model can also need recurrent state. Do not
+apply the dense formula to Qwen4. Advisor estimates are planning aids
+and do not measure allocations or resize the running server.
+
 ## 5) Model Routing and Capability Semantics
 
 | Contract point | Behavior |
@@ -107,9 +293,34 @@ flowchart LR
 |---|---|---|---|---|
 | Primary value | Throughput/control path owned by InferFlux | Stable compatibility baseline and deterministic fallback | AMD GPU serving behind the InferFlux scheduler | Apple Silicon / Metal-aligned hardware breadth |
 | Runtime core | `InferfluxCudaRuntime` + InferFlux CUDA loaders + metrics | llama.cpp runtime behind InferFlux control plane | llama.cpp GGML_HIP runtime behind InferFlux control plane | `MlxWeightLoader` + `MlxExecutionEngine`; GGUF delegates to the llama.cpp base |
-| Strong today | Native safetensors path, GGUF decode leading the wrapper at c≥8 (1.56x at c=16, Sep 4-8), memory-first dequant policy, KV auto-tune metrics, explicit provider identity | Mature GGUF behavior, lower operational risk, broad compatibility | Meets or beats stock llama.cpp on every tested architecture (dense parity to +51% MoE, Sep 13 R9700 sweep); radix prefix cache + wave-gathering admission | Real backend with factory selection and capability-guarded tests |
+| Strong today | Native safetensors path, [historical CUDA measurements](benchmarks.md), memory-first dequant policy, KV auto-tune metrics, explicit provider identity | Mature GGUF behavior, lower operational risk, broad compatibility | [R9700 concurrency results](LOCAL_SERVING.md), radix prefix cache and configurable admission | Real backend with factory selection and capability-guarded tests |
 | Current limits | Async unified batch intentionally off (sync batched execution is faster); safetensors decode trails vLLM/SGLang — tracked as the open target | Lower headroom for first-party kernel/runtime innovation | Performance tuning is newer than the CUDA path | Not the current optimization focus; perf maturity behind CUDA |
 | Operational role | Preferred when native is ready and policy allows | Compatibility/safety net when policy permits fallback | Primary AMD serving path | Hardware-breadth path |
+
+The provider identifies the execution engine. The model file determines
+the stored weight format and precision. Native `inferflux_cuda` can load
+GGUF or FP16/BF16 safetensors. In the [RTX comparison](LOCAL_SERVING.md#timed-verification-after-the-token-fixes)
+both `inferflux_cuda` and `llama_cpp_cuda` loaded identical Q4_K_M GGUF
+weights. KV cache precision is a separate setting.
+The [BF16 comparison](LOCAL_SERVING.md#native-bf16-safetensors-on-the-rtx-4000-ada)
+also exercises original Hugging Face checkpoints. Native CUDA selects
+the tokenizer and rotary layout when it loads the model. For Llama,
+the original Q/K projections use split-half rotary pairs. The GGUF
+converter reorders those rows for adjacent pairs.
+
+```mermaid
+flowchart LR
+    HF["BF16 safetensors directory"] --> S["Safetensors loader and HF tokenizer"]
+    G["Q4_K_M GGUF file"] --> N["Native GGUF loader and llama.cpp tokenizer"]
+    G --> L["llama_cpp_cuda"]
+    S --> C["inferflux_cuda"]
+    N --> C
+    C --> K["InferFlux CUDA kernels"]
+    L --> P["llama.cpp CUDA kernels"]
+```
+
+The diagram shows the tested text-generation paths with fallback
+disabled. A tokenizer log alone cannot identify the generation kernels.
 
 Backend parity principles (from the retired Backend Parity design note):
 

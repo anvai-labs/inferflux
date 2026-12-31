@@ -141,7 +141,9 @@ struct InferenceRequest {
   // Embedding work shares scheduler admission but never generation KV/session
   // state. Large input arrays yield between bounded backend calls.
   bool embedding_request{false};
-  std::shared_ptr<BackendInterface> embedding_backend;
+  // Pin the router selection across embedding slices and for standalone
+  // generation providers which do not implement llama.cpp sequence slots.
+  std::shared_ptr<BackendInterface> direct_backend;
   std::vector<std::string> embedding_inputs;
   std::size_t embedding_offset{0};
   std::size_t embedding_slice_size{32};
@@ -276,6 +278,12 @@ struct InferenceRequest {
   ResponseFormatState response_format{};
   ExecutionState execution{};
   FairnessState fairness{};
+
+  // Compare cumulative generation against the original request budget.
+  // Finishing an individual fairness slice does not exhaust that budget.
+  bool ReachedTokenLimit() const {
+    return max_tokens > 0 && fairness.total_completion_tokens >= max_tokens;
+  }
 };
 
 // RequestBatch groups requests that will execute together in a single

@@ -75,15 +75,16 @@ public:
              &on_chunk = {},
          const std::function<bool()> &should_stop = {}, int logprob_top_n = 0,
          std::vector<TokenLogprob> *out_logprobs = nullptr,
-         int first_token = -1,
-         const std::vector<std::string> &stop_seqs = {}) override;
+         int first_token = -1, const std::vector<std::string> &stop_seqs = {},
+         int *out_generated_tokens = nullptr) override;
   std::string
   Generate(const std::string &prompt, int max_tokens,
            const std::function<bool(const std::string &, const TokenLogprob *)>
                &on_chunk = {},
            const std::function<bool()> &should_stop = {}, int logprob_top_n = 0,
            std::vector<TokenLogprob> *out_logprobs = nullptr,
-           const std::vector<std::string> &stop_seqs = {}) override;
+           const std::vector<std::string> &stop_seqs = {},
+           int *out_generated_tokens = nullptr) override;
   void SetupSampler(const std::string &grammar, const std::string &root,
                     const SamplingParams &sp) override;
   void TeardownSampler() override;

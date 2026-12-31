@@ -1,11 +1,11 @@
 # InferFlux
 
 > High-throughput inference server for edge and on-premise AI workloads.
-> OpenAI-compatible APIs · Native CUDA kernels + llama.cpp · Meets or beats stock llama.cpp on AMD and NVIDIA
+> OpenAI-compatible APIs · Native CUDA kernels + llama.cpp · Continuous batching on AMD and NVIDIA
 
 **Documentation: https://anvai-labs.github.io/inferflux/**
 
-**Why InferFlux?** Small, quantized models (3B-30B) running on a single GPU can power dozens of concurrent AI tasks — but only if the serving layer doesn't bottleneck. InferFlux's C++ scheduler keeps decode batches full with wave-gathering admission and continuous batching. On an AMD Radeon AI PRO R9700 it serves every tested architecture at or above stock llama.cpp — **+51% on Qwen3-30B-A3B (MoE), +26% on LFM2.5-8B-A1B, +19% on gpt-oss-20b** at 16-way concurrency — while adding auth, policy, fairness, prefix caching, and Prometheus metrics that raw model servers don't have. Measured comparisons and methodology: [docs/COMPETITIVE_POSITIONING.md](docs/COMPETITIVE_POSITIONING.md).
+**Why InferFlux?** Serve multiple clients on one GPU with continuous batching, admission control, prefix caching, authentication and Prometheus metrics. Throughput depends on model size, the backend and how many requests overlap. See the [local serving comparison](docs/LOCAL_SERVING.md) for measured rates and latency.
 
 **Use cases:**
 - **Parallel email/document analysis** — 8 agents processing inboxes simultaneously on one RTX 4000
@@ -16,47 +16,83 @@
 - **Task orchestration** — multiple AI agents making independent decisions in parallel
 
 **Integration:** Drop-in replacement for any OpenAI-compatible client. Point `OPENAI_BASE_URL` at InferFlux and existing code works unchanged:
-- **[Victor](https://github.com/anvai-labs/victor)** — agentic AI framework with 24 providers. InferFlux as the local provider — measured at or above stock llama.cpp on every tested model class
+- **[Victor](https://github.com/anvai-labs/victor)** — agentic AI framework with 24 providers. InferFlux as the local provider
 - **LangChain / LlamaIndex / openai-python** — use InferFlux as any OpenAI-compatible endpoint
 - **NVIDIA RTX 4000 Ada** — workstation GPUs serving quantized models from 3B dense to 30B MoE at high concurrency
 
 ```mermaid
-graph LR
-    A[Clients\nOpenAI SDKs / curl / inferctl] --> B[InferFlux Server]
-    B --> C[Scheduler\nBatching + Fairness + Routing]
-    C --> D[Backends\nCPU / CUDA / ROCm / MPS / Vulkan / MLX]
-    C --> E[Policy\nAuth + Guardrails + RBAC]
-    C --> F[Ops\nMetrics + Audit + Admin APIs]
-
-    style B fill:#f2c14e
-    style C fill:#84a59d
-    style D fill:#f28482
-    style E fill:#8ecae6
-    style F fill:#90be6d
+flowchart TD
+    clients["Apps, agents and inferctl"] --> api["OpenAI-compatible HTTP API"]
+    api --> gate["Authentication, policy and rate limits"]
+    gate --> queue["Scheduler ranks queued requests"]
+    queue --> route{"Select a ready model and backend"}
+    route --> cuda["Native CUDA"]
+    route --> llama["llama.cpp on CUDA or ROCm"]
+    route --> others["Other configured backends"]
+    cuda --> batch["Prefill prompts and decode active sequences"]
+    llama --> batch
+    others --> batch
+    batch --> done["Return each completed response"]
+    done -.->|"Optional local refill"| queue
+    batch -.-> metrics["Prometheus metrics"]
+    classDef serve fill:#e1f3f0,stroke:#146157,color:#113833
+    classDef gpu fill:#eaf0fc,stroke:#3b61a7,color:#163465
+    class queue,batch,done serve
+    class cuda,llama,others gpu
 ```
 
-## Benchmarks (verified Sep 13 2026)
+## Local serving benchmarks
 
-AMD Radeon AI PRO R9700 (32 GB, ROCm 7.2) · Qwen2.5-3B Q4_K_M · 48 requests × 256 tokens, greedy, 16 concurrent · vs a stock llama.cpp server built from the same pinned source:
+**Eight clients, short prompts.** Each cell shows aggregate output
+tokens/s and peak dedicated GPU MiB above idle. All servers used the
+same Q4_K_M file per row. InferFlux used llama.cpp on ROCm or CUDA.
 
-| Model | Stock llama.cpp c=16 | InferFlux c=16 | Δ |
-|---|---:|---:|---|
-| Qwen2.5-3B (dense) | 992 tok/s | **1067 tok/s** | +8% |
-| LFM2.5-8B-A1B (hybrid MoE) | 861 tok/s | **1089 tok/s** | +26% |
-| gpt-oss-20b MXFP4 (MoE) | 598 tok/s | **710 tok/s** | +19% |
-| Qwen3-30B-A3B (MoE) | 498 tok/s | **750 tok/s** | +51% |
-| Qwen3-14B (dense) | 391 tok/s | 388 tok/s | parity |
+| GPU · model | InferFlux | llama-server | Ollama 0.40.26 |
+| --- | ---: | ---: | ---: |
+| R9700 · Qwen4 35B-A3B | 164.39 / 21,274 | 59.77 / 21,360 | 65.62 / 21,288 |
+| R9700 · Qwen2.5 3B | 529.31 / 2,679 | 506.15 / 2,688 | 443.84 / 2,718 |
+| R9700 · TinyLlama 1.1B | 1021.92 / 1,154 | 1064.26 / 1,158 | 711.85 / 1,158 |
+| RTX 4000 Ada · Qwen2.5 3B | 473.37 / 2,684 | 466.40 / 2,690 | 462.95 / 2,688 |
+| RTX 4000 Ada · TinyLlama 1.1B | 1017.31 / 1,190 | 1146.87 / 1,194 | 885.32 / 1,190 |
 
-Kernel-level correctness on the AMD GPU: 11,054/11,054 llama.cpp backend ops passed. NVIDIA RTX 4000 Ada CUDA numbers (native first-party kernels vs the llama.cpp wrapper, dated Sep 4-8 2026) and the safetensors comparison against vLLM/SGLang: [docs/benchmarks.md](docs/benchmarks.md) and [docs/COMPETITIVE_POSITIONING.md](docs/COMPETITIVE_POSITIONING.md).
+For Qwen4, InferFlux delivered **2.51× Ollama's throughput** with a
+similar GPU footprint. Cache settings changed the winner. Disabling
+llama-server's RAM prompt cache and context checkpoints raised it to
+**176.40 tokens/s at 21,337 MiB**, ahead of InferFlux. Standalone
+llama-server also led on TinyLlama in this short test.
 
-### Why InferFlux stays fast at concurrency
+With **1,024 input tokens** and eight clients on the R9700, Qwen4
+reached **45.21 tokens/s** on InferFlux versus 37.06 on llama-server
+with those caches disabled, 24.75 with standard cache settings and
+26.10 on Ollama. The respective peaks were 21,356, 21,407, 21,355 and
+21,299 MiB above idle. That comparison used 1,024 fixed scheduler pages.
+With [automatic page growth](docs/LOCAL_SERVING.md#automatic-page-growth),
+InferFlux reached **44.86 tokens/s** and grew to 585 host pages.
 
-| | InferFlux | Typical per-request servers |
-|---|---|---|
-| **Batching** | Continuous batching with wave-gathering admission — decode batches stay full as requests arrive | Rosters launch per arrival wave; solo requests hold the worker |
-| **Scheduling** | Priority/age, LPM, throughput-balanced selection, chunked prefill, fairness yield/resume | First-come-first-served |
-| **Reuse** | Radix prefix cache with backend-verified KV consistency | Per-request prefill |
-| **Surface** | Auth, policy/guardrails, fairness, Prometheus metrics, audit log around the same llama.cpp library | Raw model serving |
+A [follow-up on the corrected build](docs/LOCAL_SERVING.md#timed-verification-after-the-token-fixes)
+measured 157.98 tokens/s on short Qwen4 prompts and 43.40 at 1,024
+tokens with eight clients. This run used automatic growth and a
+different client order. The competitor figures above come from the
+original comparison.
+
+We ran two warmed passes per setting on one WSL2 workstation, with
+16 short or eight padded requests per pass and 32 output tokens each.
+The [December 31 measurements](docs/LOCAL_SERVING.md)
+include the isolated Qwen4 build, per-pass rates, longer prompts, mixed
+tasks, native CUDA, p95 latency and host memory. The [architecture
+diagrams](docs/Architecture.md#local-phased-completion) show how InferFlux
+admits requests and sizes output buffers.
+
+[Historical benchmarks](docs/benchmarks.md) cover different models and
+workloads, including the September 16-client ROCm sweep and RTX 4000 Ada
+CUDA results. Compare measurements within the same test.
+
+### Scheduling and deployment
+
+- Priority and age, prefix affinity and throughput-based selection
+- Optional decode refill, chunked prefill and per-request fairness
+- Radix prefix caching with backend-verified KV reuse
+- Auth, guardrails, metrics, audit logging and an optional [desktop dashboard](docs/DESKTOP_INTEGRATION.md)
 
 ## OSS Release Snapshot
 
@@ -73,8 +109,8 @@ Kernel-level correctness on the AMD GPU: 11,054/11,054 llama.cpp backend ops pas
 
 | State | Reading |
 |---|---|
-| Proven (ROCm, Sep 13) | Meets or beats stock llama.cpp on every tested architecture (dense parity, MoE +19-51%); hybrid-attention models fully supported |
-| Proven (CUDA) | 50+ fused GEMV kernels, FlashAttention-2, MMA decode; native `inferflux_cuda` leads the wrapper up to 1.56× at c=16 on short-completion workloads |
+| ROCm | [R9700 throughput and latency by model and client count](docs/LOCAL_SERVING.md) |
+| CUDA | Fused GEMV kernels, FlashAttention-2 and MMA decode. See [RTX 4000 Ada measurements](docs/LOCAL_SERVING.md). |
 | Strong today | API/admin/CLI contracts, backend identity, chat template rendering, GGUF metadata API, fairness, prefix cache |
 | Still open | Safetensors decode gap vs vLLM/SGLang (measured, profiled — see docs/benchmarks.md), native structured output |
 
@@ -158,7 +194,7 @@ Architecture:
 - Done: production-ready HTTP server with OpenAI-compatible APIs
 - Done: multi-backend runtime across CPU and optional GPU providers
 - Done: operator-grade auth, RBAC, metrics, audit, and admin surfaces
-- Done: documented `llama_cpp_cuda` advantage over Ollama on the published concurrent GGUF benchmark
+- Published [local serving comparisons](docs/LOCAL_SERVING.md) with per-model concurrency results
 - In progress: `inferflux_cuda` concurrency work, especially decode down-proj row-pair and row-quad kernels
 - In progress: distributed runtime ownership and failure maturity
 

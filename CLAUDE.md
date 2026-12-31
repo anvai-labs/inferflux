@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What This Is
 
-InferFlux is a C++17 inference server serving an OpenAI-compatible HTTP/1.1 REST API (SSE streaming included; no gRPC/WebSocket surface today) across CUDA, ROCm, Metal (MPS), Vulkan, and CPU backends via a unified device abstraction. Models in GGUF and safetensors formats are loaded through an integrated llama.cpp backend. The project also ships `inferctl`, a CLI client with interactive chat, streaming, and admin commands.
+InferFlux is a C++17 inference server serving an OpenAI-compatible HTTP/1.1 REST API (SSE streaming included; no gRPC/WebSocket surface today) across CUDA, ROCm, Metal (MPS), Vulkan, and CPU backends via a unified device abstraction. Native CUDA accepts GGUF and safetensors. The integrated llama.cpp backends load GGUF. The project also ships `inferctl`, a CLI client with interactive chat, streaming, and admin commands.
 
 Sibling instruction files at the repo root (`AGENTS.md`, `GEMINI.md`) cover the same ground for other agents — keep them consistent when conventions change.
 
@@ -275,34 +275,15 @@ All config knobs live in `config/server.yaml` (sections: `server`, `model`, `mod
 ## CUDA Development
 
 **Two-backend architecture:** The CUDA path has two providers that both accept GGUF models:
-- `inferflux_cuda` (`runtime/backends/cuda/inferflux_cuda_backend.cpp`, `inferflux_cuda_executor.cpp`) — first-party CUDA kernels, no llama.cpp dependency at inference time. Owns logprobs, embeddings, batched decode, 50+ fused GEMV kernels (v1 column-major + v2 cooperative-warp), FlashAttention-2 with GQA and multi-sequence decode, CUDA graph capture/replay with retry logic (3 retries before permanent disable), MMQ accumulate kernels (M=9-64 residual fusion), FlashDecode split-K attention. Use for **single-request optimization** and native feature development. Verified throughput (RTX 4000 Ada, Qwen2.5-3B Q4_K_M): c=1 76 tok/s (0.76x vs llama.cpp 100), c=4 153 tok/s (0.83x vs llama.cpp 184), c=8 168 tok/s (0.66x vs llama.cpp 253). Zero crashes at all concurrency levels. Memory: +1268 MB overhead vs llama.cpp.
-- `llama_cpp_cuda` — delegates to llama.cpp for inference. **Use for concurrent workloads**. Higher throughput today, lower ceiling for InferFlux-specific innovation.
+- `inferflux_cuda` (`runtime/backends/cuda/inferflux_cuda_backend.cpp`, `inferflux_cuda_executor.cpp`) — first-party CUDA generation kernels with llama.cpp tokenization for GGUF and a Hugging Face tokenizer for safetensors. Owns logprobs, embeddings, batched decode, 50+ fused GEMV kernels (v1 column-major + v2 cooperative-warp), FlashAttention-2 with GQA and multi-sequence decode, CUDA graph capture/replay with retry logic (3 retries before permanent disable), MMQ accumulate kernels (M=9-64 residual fusion), FlashDecode split-K attention. Use for **single-request optimization** and native feature development.
+- `llama_cpp_cuda` — delegates to llama.cpp for inference. Choose a provider from measurements on the target workload.
 
 Only structured output (grammar-constrained generation) still delegates to the llama.cpp parity backend. Logprobs and embeddings are native.
 
-**Verified benchmark** (RTX 4000 Ada 20GB, Qwen2.5-3B Q4_K_M, Apr 15 2026):
-```
-Backend             c=1 tok/s   c=4 tok/s   c=8 tok/s   Scale   GPU Peak   Quality
-───────────────     ─────────   ─────────   ─────────   ─────   ────────   ────────
-llama_cpp_cuda        99.8       184.4       252.8     2.5x     5811 MB   16/16 ✓
-inferflux_cuda        76.3       153.4       168.1     2.2x     7079 MB   partial¹
-Ollama²               ~98        ~111        ~113     1.2x     5434 MB   16/16 ✓
-LM Studio²           ~109         ~81         ~70     0.6x     7892 MB   16/16 ✓
-
-¹ inferflux_cuda: first-token logit parity excellent (top-5 Jaccard 1.0,
-  delta <0.04). Multi-token responses diverge (~10% Jaccard). MMVQ kernels
-  use same precision as llama.cpp (__dp4a + FP32 accum + FP16 output).
-  Divergence root cause under investigation (attention/RoPE/residual path).
-² Ollama/LM Studio from Apr 14 run (remote host). Both use llama.cpp.
-
-inferflux_cuda vs llama_cpp: c=1 0.76x | c=4 0.83x | c=8 0.66x | Memory +1268 MB
-inferflux_cuda vs Ollama:    c=4 1.38x | c=8 1.49x FASTER
-inferflux_cuda vs LM Studio: c=4 1.89x | c=8 2.40x FASTER
-
-Key: llama_cpp_cuda is the recommended production backend.
-inferflux_cuda beats Ollama and LM Studio at c>=4.
-Primary bottleneck: FFN MMVQ kernels (45% of decode time).
-See docs/TechDebt_and_Competitive_Roadmap.md for optimization roadmap.
+Refer to [local GGUF serving](docs/LOCAL_SERVING.md) for current R9700 and RTX 4000 Ada
+measurements and [historical benchmarks](docs/benchmarks.md) for earlier
+comparisons. Keep rates specific to a model, device, client count
+and workload. The wrapper provider and standalone llama-server are distinct.
 
 After source changes, use a fresh CUDA build directory to avoid stale WSL
 objects. For a CUDA-only benchmark, explicitly pass -DENABLE_ROCM=OFF.
@@ -310,6 +291,8 @@ Combined CUDA+ROCm builds are supported through separate mixed-vendor
 backend modules; qualify that deployment through the trusted same-process
 gate. Do not overwrite a serving build directory to run a benchmark.
 Example with a new, unused directory:
+
+```sh
   cmake -S . -B build-cuda-fresh -DENABLE_CUDA=ON -DENABLE_ROCM=OFF
   cmake --build build-cuda-fresh -j$(nproc) --target inferfluxd
 ```

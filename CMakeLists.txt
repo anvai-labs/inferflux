@@ -51,6 +51,7 @@ add_library(inferflux_core STATIC
   runtime/backends/cpu/llama_cpp_backend.h
   runtime/backends/llama/llama_device_placement.cpp
   runtime/backends/llama/llama_cpp_backend.cpp
+  runtime/backends/llama/llama_context_config.h
   runtime/backends/llama/llama_cpp_backend.h
   runtime/backends/native/native_inference_runtime.h
   runtime/backends/cuda/native/dispatch_operator_health.cpp
@@ -440,6 +441,11 @@ if(ENABLE_ROCM)
     set(GGML_HIP ON CACHE BOOL "" FORCE)
     target_compile_definitions(inferflux_core PUBLIC INFERFLUX_HAS_ROCM=1)
     target_link_libraries(inferflux_core PUBLIC hip::host roc::rocblas roc::hipblas)
+
+    # Isolate HIP shutdown diagnostics from the inference runtime.
+    add_executable(inferflux_hip_teardown_probe EXCLUDE_FROM_ALL
+      tests/tools/hip_teardown_probe.cpp)
+    target_link_libraries(inferflux_hip_teardown_probe PRIVATE hip::host)
 
     # Add ROCm backend sources
     target_sources(inferflux_core PRIVATE
@@ -1438,6 +1444,13 @@ if(Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE}
                    tests/integration/benchmark_response_classifier_test.py)
   set_tests_properties(IntegrationBenchmarkResponseClassifier PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    TIMEOUT 30)
+
+  add_test(NAME IntegrationLocalServingBenchmark
+           COMMAND ${Python3_EXECUTABLE}
+                   tests/integration/local_serving_benchmark_test.py)
+  set_tests_properties(IntegrationLocalServingBenchmark PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     TIMEOUT 30)
 

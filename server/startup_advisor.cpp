@@ -1,6 +1,7 @@
 #include "server/startup_advisor.h"
 #include "runtime/backends/cuda/native/gguf_util.h"
 #include "runtime/backends/llama/llama_backend_traits.h"
+#include "runtime/kv_cache/paged_kv_cache.h"
 #include "server/logging/logger.h"
 #include "server/quantization_detection.h"
 
@@ -283,28 +284,30 @@ int CheckDynamicSlotAllocation(const StartupAdvisorContext &ctx,
                       std::max(1, ctx.config.max_parallel_sequences);
 
   if (slot_ratio < 0.5 || slot_ratio > 2.0) {
-    log::Info(kComponent,
-              "[RECOMMEND] slot_allocation: GPU has " +
-                  FormatBytes(ctx.gpu.total_vram_bytes) + " (" +
-                  std::to_string(ctx.gpu.total_vram_bytes / kMiB) + " MB)\n" +
-                  "  Model: " + ctx.models[0].id + " (" +
-                  FormatBytes(rec.model_size_bytes) + " loaded, " +
-                  ctx.models[0].quantization_string + ")\n" +
-                  "  Current: max_parallel_sequences=" +
-                  std::to_string(ctx.config.max_parallel_sequences) +
-                  ", n_ctx=" + std::to_string(ctx.config.n_ctx) + "\n" +
-                  "  Recommended: max_parallel_sequences=" +
-                  std::to_string(rec.recommended_max_slots) +
-                  ", n_ctx=" + std::to_string(rec.recommended_n_ctx) + "\n" +
-                  "  Memory breakdown:\n" +
-                  "    - Model: " + FormatBytes(rec.model_size_bytes) + "\n" +
-                  "    - Overhead: " + FormatBytes(rec.overhead_bytes) + "\n" +
-                  "    - KV cache: " + FormatBytes(rec.total_kv_bytes) + " (" +
-                  std::to_string(rec.recommended_max_slots) + " slots × " +
-                  FormatBytes(rec.per_slot_kv_bytes) + " per slot)\n" +
-                  "    - Total: " + FormatBytes(rec.total_needed_bytes) + " (" +
-                  std::to_string(rec.utilization_percent) + "% of GPU)\n" +
-                  "  Config:\n" + rec.config_yaml_snippet);
+    log::Info(
+        kComponent,
+        "[RECOMMEND] slot_allocation: GPU has " +
+            FormatBytes(ctx.gpu.total_vram_bytes) + " (" +
+            std::to_string(ctx.gpu.total_vram_bytes / kMiB) + " MB)\n" +
+            "  Model: " + ctx.models[0].id + " (" +
+            FormatBytes(rec.model_size_bytes) + " estimated weights, " +
+            ctx.models[0].quantization_string + ")\n" +
+            "  Current: max_parallel_sequences=" +
+            std::to_string(ctx.config.max_parallel_sequences) +
+            ", tokens_per_sequence=" + std::to_string(ctx.config.n_ctx) + "\n" +
+            "  Estimated ceiling: max_parallel_sequences=" +
+            std::to_string(rec.recommended_max_slots) +
+            ", tokens_per_sequence=" + std::to_string(rec.recommended_n_ctx) +
+            "\n" + "  Memory breakdown:\n" +
+            "    - Model: " + FormatBytes(rec.model_size_bytes) + "\n" +
+            "    - Overhead: " + FormatBytes(rec.overhead_bytes) + "\n" +
+            "    - KV cache: " + FormatBytes(rec.total_kv_bytes) + " (" +
+            std::to_string(rec.recommended_max_slots) + " slots × " +
+            FormatBytes(rec.per_slot_kv_bytes) + " per slot)\n" +
+            "    - Total: " + FormatBytes(rec.total_needed_bytes) + " (" +
+            std::to_string(rec.utilization_percent) + "% of GPU)\n" +
+            "  Per-model settings at this ceiling:\n" +
+            rec.config_yaml_snippet);
 
     // Log warnings if any
     for (const auto &warning : rec.warnings) {
@@ -355,7 +358,9 @@ CalculateOptimalSlotAllocation(const StartupAdvisorContext &ctx) {
       });
 
   // Step 1: Estimate loaded model size
-  rec.model_size_bytes = EstimateLoadedModelSize(model);
+  rec.model_size_bytes = model.estimated_loaded_size_bytes > 0
+                             ? model.estimated_loaded_size_bytes
+                             : EstimateLoadedModelSize(model);
   if (rec.model_size_bytes == 0) {
     // Fallback to file size if estimation fails
     rec.model_size_bytes = model.file_size_bytes;
@@ -449,16 +454,18 @@ CalculateOptimalSlotAllocation(const StartupAdvisorContext &ctx) {
   }
   available_for_kv = target_vram - rec.model_size_bytes - rec.overhead_bytes;
 
-  // Step 5: Determine model architecture (defaults for Qwen 2.5 3B)
-  int n_layers = model.n_layers > 0 ? model.n_layers : 36;
-  int hidden_dim = model.hidden_dim > 0 ? model.hidden_dim : 128;
-
-  // Step 6: Get or estimate context window
-  int n_ctx = ctx.config.n_ctx > 0 ? ctx.config.n_ctx : 2048;
-
-  // Step 7: Calculate per-slot KV cache size
-  rec.per_slot_kv_bytes = CalculatePerSlotKvSize(n_ctx, hidden_dim, n_layers,
-                                                 32, sizeof(float) * 2);
+  // Prefer the loaded model's geometry. Preserve the conservative legacy
+  // fallback for callers without a known per-sequence KV footprint.
+  const int n_ctx = ctx.config.n_ctx > 0 ? ctx.config.n_ctx : 2048;
+  rec.per_slot_kv_bytes = ctx.config.sequence_slot_bytes;
+  if (rec.per_slot_kv_bytes == 0) {
+    const int layers = model.n_layers > 0 ? model.n_layers : 36;
+    const int width = model.hidden_dim > 0 ? model.hidden_dim : 128;
+    rec.per_slot_kv_bytes =
+        CalculatePerSlotKvSize(n_ctx, width, layers, 1, sizeof(float) * 2);
+    rec.warnings.emplace_back(
+        "KV geometry unavailable. Slot count uses a heuristic.");
+  }
   if (rec.per_slot_kv_bytes == 0) {
     rec.warnings.push_back(
         "Invalid KV cache estimate (per-slot bytes is zero)");
@@ -470,9 +477,7 @@ CalculateOptimalSlotAllocation(const StartupAdvisorContext &ctx) {
       ClampToInt(available_for_kv / rec.per_slot_kv_bytes);
 
   // Step 9: Apply practical limits
-  // Minimum 10 slots for reasonable concurrent operation
-  // Maximum 256 slots for large contexts
-  // Both can be overridden via environment variables
+  // The preferred minimum never overrides a memory or context limit.
   int min_slots = 10;
   int max_slots = 256;
 
@@ -493,8 +498,17 @@ CalculateOptimalSlotAllocation(const StartupAdvisorContext &ctx) {
     }
   }
 
+  if (max_slots_by_memory < 1) {
+    rec.warnings.emplace_back("No sequence fits the estimated KV budget.");
+    return rec;
+  }
   rec.recommended_max_slots =
-      std::max(min_slots, std::min(max_slots, max_slots_by_memory));
+      std::min({max_slots_by_memory, std::max(1, max_slots),
+                std::numeric_limits<int>::max() / n_ctx});
+  if (rec.recommended_max_slots < min_slots) {
+    rec.warnings.emplace_back(
+        "Requested minimum exceeds the available slot budget.");
+  }
   rec.recommended_n_ctx = n_ctx;
 
   // Step 10: Calculate totals
@@ -507,12 +521,12 @@ CalculateOptimalSlotAllocation(const StartupAdvisorContext &ctx) {
 
   rec.valid = true;
 
-  // Step 11: Generate config YAML snippet
+  // Per-model context_size is the total pool across sequence slots.
   std::ostringstream config;
-  config << "runtime:\n";
-  config << "  llama:\n";
   config << "    max_parallel_sequences: " << rec.recommended_max_slots << "\n";
-  config << "    n_ctx: " << rec.recommended_n_ctx;
+  config << "    context_size: "
+         << static_cast<std::uint64_t>(rec.recommended_n_ctx) *
+                rec.recommended_max_slots;
   rec.config_yaml_snippet = config.str();
 
   return rec;
@@ -677,21 +691,25 @@ std::uint64_t EstimateLoadedModelSize(const AdvisorModelInfo &model) {
 // Public API: Calculate per-slot KV cache size
 // ---------------------------------------------------------------------------
 std::uint64_t CalculatePerSlotKvSize(int n_ctx, int hidden_dim, int n_layers,
-                                     int n_heads, size_t element_size) {
-  (void)n_heads;
-  if (n_ctx <= 0 || hidden_dim <= 0 || n_layers <= 0 || element_size == 0U) {
+                                     int n_heads, size_t element_size,
+                                     int n_kv_heads) {
+  if (n_ctx <= 0 || hidden_dim <= 0 || n_layers <= 0 || element_size == 0 ||
+      n_heads <= 0 || hidden_dim % n_heads != 0 || n_kv_heads < 0 ||
+      (n_kv_heads && n_heads % n_kv_heads != 0)) {
     return 0;
   }
+  if (n_kv_heads == 0)
+    n_kv_heads = n_heads;
 
-  // KV cache for one sequence:
-  // - K cache: n_ctx × hidden_dim × n_layers × element_size
-  // - V cache: n_ctx × hidden_dim × n_layers × element_size
-  // Total: 2 × n_ctx × hidden_dim × n_layers × element_size
-
-  return 2ULL * static_cast<std::uint64_t>(n_ctx) *
-         static_cast<std::uint64_t>(hidden_dim) *
-         static_cast<std::uint64_t>(n_layers) *
-         static_cast<std::uint64_t>(element_size);
+  // K and V each store one vector per KV head, not per query head.
+  std::uint64_t bytes = element_size;
+  for (int factor : {2, n_ctx, n_layers, hidden_dim / n_heads, n_kv_heads}) {
+    if (bytes > std::numeric_limits<std::uint64_t>::max() /
+                    static_cast<std::uint64_t>(factor))
+      return 0;
+    bytes *= static_cast<std::uint64_t>(factor);
+  }
+  return bytes;
 }
 
 // ---------------------------------------------------------------------------
@@ -787,30 +805,20 @@ int CheckPhaseOverlap(const StartupAdvisorContext &ctx) {
   return 1;
 }
 
-// Rule 5: KV cache pages — large free VRAM, low page count.
+// Rule 5: Host scheduler pages are independent of device VRAM.
 int CheckKvCachePages(const StartupAdvisorContext &ctx) {
-  if (!ctx.gpu.available || ctx.gpu.free_vram_bytes == 0)
+  const auto tokens =
+      static_cast<std::size_t>(std::max(1, ctx.config.max_batch_tokens));
+  const auto rows =
+      static_cast<std::size_t>(std::max(1, ctx.config.max_batch_size));
+  // One extra page per prompt, plus at most one rounding page per row.
+  const auto suggested = tokens / PagedKVCache::kTokensPerBlock + rows * 2;
+  if (ctx.config.kv_cpu_pages >= PagedKVCache::PromptBlocks(tokens) - 1)
     return 0;
-
-  // Suggest more pages when free VRAM > 4 GB and pages <= 64.
-  constexpr std::uint64_t kFourGiB = 4ULL * kGiB;
-  if (ctx.gpu.free_vram_bytes < kFourGiB)
-    return 0;
-  if (ctx.config.kv_cpu_pages > 64)
-    return 0;
-
-  constexpr std::uint64_t kPageGranularityBytes = 64ULL * kMiB;
-  std::size_t suggested =
-      static_cast<std::size_t>(ctx.gpu.free_vram_bytes / kPageGranularityBytes);
-  if (suggested <= ctx.config.kv_cpu_pages)
-    return 0;
-
   log::Info(kComponent,
-            "[RECOMMEND] kv_cache: " +
-                std::to_string(ctx.gpu.free_vram_bytes / kMiB) +
-                " MB VRAM free with only " +
-                std::to_string(ctx.config.kv_cpu_pages) +
-                " KV pages — increase runtime.paged_kv.cpu_pages to " +
+            "[RECOMMEND] kv_cache: " + std::to_string(ctx.config.kv_cpu_pages) +
+                " host pages may limit full batches. For long prompts consider "
+                "runtime.paged_kv.max_cpu_pages=" +
                 std::to_string(suggested));
   return 1;
 }

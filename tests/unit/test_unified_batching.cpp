@@ -2,6 +2,7 @@
 #include "runtime/execution/batch_executor.h"
 #include "scheduler/single_model_router.h"
 #include "server/metrics/metrics.h"
+#include <algorithm>
 #include <catch2/catch_amalgamated.hpp>
 #include <chrono>
 #include <condition_variable>
@@ -210,7 +211,7 @@ public:
       const std::string &, int,
       const std::function<bool(const std::string &, const TokenLogprob *)> &,
       const std::function<bool()> &, int, std::vector<TokenLogprob> *,
-      const std::vector<std::string> &) override {
+      const std::vector<std::string> &, int * = nullptr) override {
     return {};
   }
 
@@ -327,6 +328,52 @@ TEST_CASE("BatchExecutor: Unified Batching & Chunked Prefill",
                                                   router, nullptr);
 
   auto mock_backend = std::make_shared<MockUnifiedBackend>();
+
+  SECTION("Completed rows keep their original indices during delivery") {
+    InferenceRequest rows[3];
+    RequestBatch batch;
+    for (int i = 0; i < 3; ++i) {
+      auto &req = rows[i];
+      req.phase = RequestPhase::kDecode;
+      req.n_past = 10;
+      req.sequence_id = i;
+      req.first_token = 42;
+      req.first_piece = "x";
+      req.max_tokens = i == 1 ? 1 : 3;
+      req.block_table = {i};
+      batch.requests.push_back(&req);
+    }
+    SECTION("The vector adapter preserves input order") {
+      const auto results = executor->ExecuteBatch(
+          batch, {mock_backend, mock_backend, mock_backend});
+      REQUIRE(results.size() == 3);
+      CHECK(results[0].completion == "xxx");
+      CHECK(results[1].completion == "x");
+      CHECK(results[2].completion == "xxx");
+    }
+    SECTION("A partial step drains only the remaining rows") {
+      struct PartialBackend final : MockUnifiedBackend {
+        std::vector<UnifiedBatchOutput> ExecuteUnifiedBatch(
+            const std::vector<UnifiedBatchInput> &inputs) override {
+          auto outputs = MockUnifiedBackend::ExecuteUnifiedBatch(inputs);
+          outputs.pop_back();
+          return outputs;
+        }
+      };
+      auto backend = std::make_shared<PartialBackend>();
+      std::vector<std::size_t> delivered;
+      executor->ExecuteBatch(batch, {backend, backend, backend},
+                             [&](std::size_t index, InferenceResult) {
+                               delivered.push_back(index);
+                             });
+      REQUIRE(backend->calls.size() == 1);
+      CHECK(backend->calls[0].inputs.size() == 2);
+      REQUIRE(delivered.size() == 3);
+      CHECK(delivered.front() == 1);
+      std::sort(delivered.begin(), delivered.end());
+      CHECK(delivered == std::vector<std::size_t>{0, 1, 2});
+    }
+  }
 
   SECTION("Chunked Prefill for a large prompt") {
     InferenceRequest req;
@@ -964,6 +1011,7 @@ TEST_CASE(
   auto first = executor->ExecuteBatch(batch, {backend});
   REQUIRE(first.size() == 1);
   REQUIRE(first[0].completion == "B0");
+  CHECK_FALSE(first[0].finish_reason_length);
   REQUIRE(req.accumulated_output == "B0");
   REQUIRE(req.phase == RequestPhase::kPending);
   REQUIRE(req.fairness.remaining_decode_tokens == 2);
@@ -971,6 +1019,7 @@ TEST_CASE(
   auto second = executor->ExecuteBatch(batch, {backend});
   REQUIRE(second.size() == 1);
   REQUIRE(second[0].completion == "B1");
+  CHECK_FALSE(second[0].finish_reason_length);
   REQUIRE(req.accumulated_output == "B0B1");
   REQUIRE(req.phase == RequestPhase::kPending);
   REQUIRE(req.fairness.remaining_decode_tokens == 1);
@@ -978,6 +1027,7 @@ TEST_CASE(
   auto third = executor->ExecuteBatch(batch, {backend});
   REQUIRE(third.size() == 1);
   REQUIRE(third[0].completion == "B2");
+  CHECK(third[0].finish_reason_length);
   REQUIRE(req.accumulated_output == "B0B1B2");
   REQUIRE(req.phase == RequestPhase::kFinished);
   REQUIRE(req.fairness.total_completion_tokens == 3);
@@ -1024,6 +1074,7 @@ TEST_CASE("BatchExecutor resumes fairness-sliced unified prefill decode with"
   auto first = executor->ExecuteBatch(batch, {backend});
   REQUIRE(first.size() == 1);
   REQUIRE(first[0].completion == "A0");
+  CHECK_FALSE(first[0].finish_reason_length);
   REQUIRE(req.accumulated_output == "A0");
   REQUIRE(req.phase == RequestPhase::kPending);
   REQUIRE(req.fairness.remaining_decode_tokens == 1);
@@ -1031,6 +1082,7 @@ TEST_CASE("BatchExecutor resumes fairness-sliced unified prefill decode with"
   auto second = executor->ExecuteBatch(batch, {backend});
   REQUIRE(second.size() == 1);
   REQUIRE(second[0].completion == "A1");
+  CHECK(second[0].finish_reason_length);
   REQUIRE(req.accumulated_output == "A0A1");
   REQUIRE(req.phase == RequestPhase::kFinished);
   REQUIRE(req.fairness.total_completion_tokens == 2);
@@ -1454,7 +1506,7 @@ public:
       const std::string &prompt, int max_tokens,
       const std::function<bool(const std::string &, const TokenLogprob *)> &,
       const std::function<bool()> &, int, std::vector<TokenLogprob> *,
-      const std::vector<std::string> &) override {
+      const std::vector<std::string> &, int * = nullptr) override {
     generate_calls.push_back({prompt, max_tokens});
     // Deterministic filler longer than any burst slice so TokenCount()
     // reports a non-trivial completion.
@@ -1466,6 +1518,56 @@ public:
   }
 };
 } // namespace
+
+namespace {
+// The generated tokens can merge or split if their text is encoded again.
+class UsageBackend final : public LlamaCppBackend {
+public:
+  bool IsReady() const override { return true; }
+  int TokenCount(const std::string &text) const override {
+    return static_cast<int>(text.size());
+  }
+
+  std::string Generate(
+      const std::string &prompt, int,
+      const std::function<bool(const std::string &, const TokenLogprob *)> &,
+      const std::function<bool()> &, int, std::vector<TokenLogprob> *,
+      const std::vector<std::string> &, int *generated) override {
+    if (generated)
+      *generated = prompt == "early" ? 2 : 4;
+    return prompt == "early" ? "several bytes" : "x";
+  }
+};
+} // namespace
+
+TEST_CASE("Direct generation charges the actual count even when text "
+          "re-encodes differently",
+          "[unified_batch][generation_usage]") {
+  SimpleTokenizer tokenizer;
+  BatchExecutor executor(&tokenizer, std::make_shared<CPUDeviceContext>(),
+                         nullptr, std::make_shared<SingleModelRouter>(),
+                         nullptr);
+  auto backend = std::make_shared<UsageBackend>();
+  InferenceRequest early, full;
+  early.prompt = "early";
+  full.prompt = "full";
+  for (auto *req : {&early, &full}) {
+    req->max_tokens = 4;
+    req->fairness.remaining_decode_tokens = 4;
+  }
+  RequestBatch batch;
+  batch.requests = {&early, &full};
+  const auto results = executor.ExecuteBatch(batch, {backend, backend});
+  REQUIRE(results.size() == 2);
+  CHECK(results[0].completion_tokens == 2);
+  CHECK_FALSE(results[0].finish_reason_length);
+  CHECK(early.fairness.remaining_decode_tokens == 2);
+  CHECK(early.fairness.service_tokens == results[0].prompt_tokens + 2);
+  CHECK(results[1].completion_tokens == 4);
+  CHECK(results[1].finish_reason_length);
+  CHECK(full.fairness.remaining_decode_tokens == 0);
+  CHECK(full.fairness.total_completion_tokens == 4);
+}
 
 TEST_CASE("BatchExecutor does not burst-slice legacy Generate() requests",
           "[unified_batch][decode_burst]") {

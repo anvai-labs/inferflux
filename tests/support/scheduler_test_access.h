@@ -12,11 +12,13 @@ public:
   explicit SchedulerTestAccess(Scheduler &s) : s_(s) {}
 
   auto &pending_prefill() { return s_.pending_prefill_; }
+  void notify_prefill() { s_.prefill_cv_.notify_one(); }
   auto &pending_decode() { return s_.pending_decode_; }
   auto &queue_mutex() { return s_.queue_mutex_; }
 
   auto &slot_manager() { return s_.slot_manager_; }
   int max_batch_size() const { return s_.config_.max_batch_size; }
+  int min_batch_size() const { return s_.config_.min_batch_size; }
 
   auto BuildBatchLocked() { return s_.BuildBatchLocked(); }
 

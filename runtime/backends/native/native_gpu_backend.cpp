@@ -427,13 +427,15 @@ std::string NativeGpuBackend::Decode(
         &on_chunk,
     const std::function<bool()> &should_stop, int logprob_top_n,
     std::vector<TokenLogprob> *out_logprobs, int first_token,
-    const std::vector<std::string> &stop_seqs) {
+    const std::vector<std::string> &stop_seqs, int *out_generated_tokens) {
+  if (out_generated_tokens)
+    *out_generated_tokens = 0;
   if (UsesStructuredConstraintSampler()) {
     auto parity_backend = EnsureParityBackend();
     if (parity_backend && parity_backend->IsReady()) {
-      return parity_backend->Decode(n_past, sequence_id, max_tokens, on_chunk,
-                                    should_stop, logprob_top_n, out_logprobs,
-                                    first_token, stop_seqs);
+      return parity_backend->Decode(
+          n_past, sequence_id, max_tokens, on_chunk, should_stop, logprob_top_n,
+          out_logprobs, first_token, stop_seqs, out_generated_tokens);
     }
   }
 
@@ -453,7 +455,9 @@ std::string NativeGpuBackend::Decode(
 
   std::string output;
   int current_token = first_token;
-  int visible_tokens_generated = 0;
+  int local_count = 0;
+  int &visible_tokens_generated =
+      out_generated_tokens ? *out_generated_tokens : local_count;
   int non_emitting_steps = 0;
   const int max_non_emitting_steps = std::max(max_tokens * 8, 32);
 
@@ -597,12 +601,15 @@ std::string NativeGpuBackend::Generate(
         &on_chunk,
     const std::function<bool()> &should_stop, int logprob_top_n,
     std::vector<TokenLogprob> *out_logprobs,
-    const std::vector<std::string> &stop_seqs) {
+    const std::vector<std::string> &stop_seqs, int *out_generated_tokens) {
+  if (out_generated_tokens)
+    *out_generated_tokens = 0;
   if (UsesStructuredConstraintSampler()) {
     auto parity_backend = EnsureParityBackend();
     if (parity_backend && parity_backend->IsReady()) {
       return parity_backend->Generate(prompt, max_tokens, on_chunk, should_stop,
-                                      logprob_top_n, out_logprobs, stop_seqs);
+                                      logprob_top_n, out_logprobs, stop_seqs,
+                                      out_generated_tokens);
     }
   }
 
@@ -676,7 +683,9 @@ std::string NativeGpuBackend::Generate(
 
   int current_token = first_step.token;
   int n_past = total_prompt;
-  int visible_tokens_generated = 0;
+  int local_count = 0;
+  int &visible_tokens_generated =
+      out_generated_tokens ? *out_generated_tokens : local_count;
   int non_emitting_steps = 0;
   const int max_non_emitting_steps = std::max(max_tokens * 8, 32);
 

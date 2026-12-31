@@ -1,5 +1,6 @@
 #include "runtime/kv_cache/paged_kv_cache.h"
 #include <catch2/catch_amalgamated.hpp>
+#include <limits>
 #include <vector>
 
 using namespace inferflux;
@@ -99,4 +100,62 @@ TEST_CASE("PagedKVCache: usage snapshot reports block and byte ownership",
   snapshot = cache.GetUsageSnapshot();
   REQUIRE(snapshot.used_blocks == 0);
   REQUIRE(snapshot.free_blocks == 5);
+}
+
+TEST_CASE("Scheduler pages grow only on demand and preserve live references",
+          "[paged_kv][page_growth]") {
+  for (auto policy : {PagedKVCache::EvictionPolicy::kLRU,
+                      PagedKVCache::EvictionPolicy::kClock}) {
+    PagedKVCache cache(32, 64, policy, 520);
+    REQUIRE(cache.GetUsageSnapshot().total_blocks == 32);
+    REQUIRE(cache.GetUsageSnapshot().max_blocks == 520);
+    auto first = cache.ReserveBlocks(17);
+    REQUIRE(cache.GetUsageSnapshot().total_blocks == 32);
+    cache.Write(first.front(), {1, 2});
+    cache.AcquireBlocks(first);
+    cache.ReleaseBlocksRef(first);
+    auto rest = cache.TryReserveBlocks(503);
+    REQUIRE(rest.size() == 503);
+    REQUIRE(cache.Read(first.front()) == std::vector<float>{1, 2});
+    REQUIRE(cache.GetUsageSnapshot().used_blocks == 520);
+    REQUIRE(cache.TryReserveBlocks(1).empty());
+    REQUIRE_THROWS_AS(cache.ReservePage(), std::runtime_error);
+    cache.ReleaseBlocks(rest);
+    REQUIRE(cache.TryReserveBlocks(504).empty());
+    REQUIRE(cache.NumFreeBlocks() == 503);
+    cache.ReleaseBlocksRef(first);
+    REQUIRE(cache.NumFreeBlocks() == 520);
+    for (int i = 0; i < 8; ++i)
+      REQUIRE(cache.ReserveBlocks(65).size() == 65);
+  }
+}
+
+TEST_CASE("Page ceilings preserve explicit budgets and pending swaps",
+          "[paged_kv][page_growth]") {
+  using Policy = PagedKVCache::EvictionPolicy;
+  PagedKVCache fixed(2, 64);
+  REQUIRE(fixed.TryReserveBlocks(3).empty());
+  REQUIRE(fixed.GetUsageSnapshot().total_blocks == 2);
+  REQUIRE_THROWS_AS(PagedKVCache(3, 64, Policy::kLRU, 2),
+                    std::invalid_argument);
+  PagedKVCache cache(2, 64, Policy::kClock, 10);
+  auto id = cache.ReservePage();
+  cache.Write(id, {5});
+  auto handles = cache.SwapOut({id});
+  auto target = cache.ReserveBlocks(5);
+  REQUIRE(cache.GetUsageSnapshot().total_blocks == 5);
+  cache.SwapIn(handles, {target.front()});
+  REQUIRE(cache.Read(target.front()) == std::vector<float>{5});
+  REQUIRE(cache.NumAvailableHostBlocks() == 10);
+  REQUIRE(
+      cache.TryReserveBlocks(std::numeric_limits<std::size_t>::max()).empty());
+  REQUIRE(cache.GetUsageSnapshot().total_blocks == 5);
+}
+
+TEST_CASE("Prompt page budget includes partial blocks and a decode page",
+          "[paged_kv][page_growth]") {
+  CHECK(PagedKVCache::PromptBlocks(16) == 2);
+  CHECK(PagedKVCache::PromptBlocks(17) == 3);
+  CHECK(8 * PagedKVCache::PromptBlocks(256) == 136);
+  CHECK(8 * PagedKVCache::PromptBlocks(1024) == 520);
 }

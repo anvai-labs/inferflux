@@ -2,7 +2,9 @@
 
 ## Project Overview
 
-This project, named **InferFlux**, is a high-performance inference server written in C++. It is designed to be a drop-in replacement for services like LM Studio and Ollama, with a strong focus on enterprise-grade features and performance.
+**InferFlux** is a C++ inference server with OpenAI-compatible endpoints.
+See [local serving results](docs/LOCAL_SERVING.md) for comparisons with
+Ollama and standalone llama-server on specific models and hardware.
 
 The server is built with a modular architecture, supporting multiple backends for different hardware targets, including CPU, CUDA, ROCm, Apple Metal (MPS), Vulkan, and an experimental MLX path. It can load models in GGUF and safetensors formats, either from local storage or from Hugging Face.
 

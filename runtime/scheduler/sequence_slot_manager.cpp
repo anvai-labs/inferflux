@@ -99,18 +99,10 @@ SequenceSlotManager::AcquireLease(int64_t request_id, int sequence_capacity) {
   // clears backend KV before releasing the slot.
 
   auto slot = FindFreeSlot(sequence_capacity);
-  if (!slot) {
-    const auto retiring = std::count_if(
-        slots_.begin(), slots_.end(), [](const SequenceSlot &entry) {
-          return entry.state == SequenceState::kRetiring;
-        });
-    log::Warn("slot_manager",
-              "No free slots available (request " + std::to_string(request_id) +
-                  ", used: " + std::to_string(GetUsedSlotCountLocked()) + "/" +
-                  std::to_string(max_slots_) +
-                  ", retiring: " + std::to_string(retiring) + ")");
+  // An occupied pool is normal while the scheduler reclaims warm donors.
+  // Report exhaustion only if its admission retry also fails.
+  if (!slot)
     return std::nullopt;
-  }
 
   auto &entry = slots_[*slot];
   const auto now = std::chrono::steady_clock::now();
@@ -340,19 +332,13 @@ size_t SequenceSlotManager::GetRetiringSlotCount() const {
 size_t SequenceSlotManager::GetUsedSlotCount() const {
   std::shared_lock<std::shared_mutex> lock(mutex_);
 
-  return std::count_if(slots_.begin(), slots_.end(), [](const SequenceSlot &s) {
-    return s.state == SequenceState::kPrefilling ||
-           s.state == SequenceState::kDecoding;
-  });
+  return GetUsedSlotCountLocked();
 }
 
 size_t SequenceSlotManager::GetFreeSlotCount() const {
   std::shared_lock<std::shared_mutex> lock(mutex_);
 
-  return std::count_if(slots_.begin(), slots_.end(), [](const SequenceSlot &s) {
-    return s.state == SequenceState::kIdle ||
-           s.state == SequenceState::kEvicted;
-  });
+  return GetFreeSlotCountLocked();
 }
 
 std::vector<SequenceSlot> SequenceSlotManager::GetSlotStatus() const {

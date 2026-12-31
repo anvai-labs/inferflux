@@ -3,6 +3,7 @@
 #include "server/logging/logger.h"
 
 #include <algorithm>
+#include <charconv>
 #include <climits>
 #include <fstream>
 #include <sstream>
@@ -135,7 +136,8 @@ MlxTokenizer::PreTokenize(const std::string &text) const {
   if (pre_tok_ == PreTokenizerType::Metaspace) {
     // Replace spaces with ▁ and optionally prepend ▁.
     std::string modified;
-    if (add_prefix_space_ && !text.empty() && text[0] != ' ')
+    if (add_prefix_space_ && !text.empty() &&
+        (normalize_metaspace_ || text[0] != ' '))
       modified = kMetaMark;
     for (char c : text) {
       if (c == ' ')
@@ -152,9 +154,15 @@ MlxTokenizer::PreTokenize(const std::string &text) const {
       if (uc == 0xE2 && i + 2 < modified.size() &&
           static_cast<unsigned char>(modified[i + 1]) == 0x96 &&
           static_cast<unsigned char>(modified[i + 2]) == 0x81) {
-        if (!current.empty())
-          result.push_back(current);
-        current = kMetaMark;
+        // Group consecutive markers so BPE can merge runs of whitespace.
+        if (normalize_metaspace_ && current.size() >= 3 &&
+            current.compare(current.size() - 3, 3, kMetaMark) == 0) {
+          current += kMetaMark;
+        } else {
+          if (!current.empty())
+            result.push_back(current);
+          current = kMetaMark;
+        }
         i += 3;
       } else {
         current += modified[i++];
@@ -244,6 +252,8 @@ MlxTokenizer::BpeEncode(const std::string &word) const {
 void MlxTokenizer::Reset() {
   loaded_ = false;
   pre_tok_ = PreTokenizerType::Unknown;
+  normalize_metaspace_ = false;
+  byte_fallback_ = false;
   add_prefix_space_ = true;
   add_bos_token_ = true;
   vocab_.clear();
@@ -497,6 +507,28 @@ bool MlxTokenizer::Load(const std::filesystem::path &model_dir) {
     }
   }
 
+  // TinyLlama and other SentencePiece BPE exports use this normalizer
+  // with a null pre-tokenizer. Do not treat arbitrary replacements as spaces.
+  if ((!j.contains("pre_tokenizer") || j["pre_tokenizer"].is_null()) &&
+      j.contains("normalizer") && j["normalizer"].is_object()) {
+    const auto &norm = j["normalizer"];
+    if (get_string_field(norm, "type", "") == "Sequence" &&
+        norm.contains("normalizers") && norm["normalizers"].is_array()) {
+      const auto &steps = norm["normalizers"];
+      if (steps.size() == 2 && steps[0].is_object() && steps[1].is_object() &&
+          get_string_field(steps[0], "type", "") == "Prepend" &&
+          get_string_field(steps[0], "prepend", "") == kMetaMark &&
+          get_string_field(steps[1], "type", "") == "Replace" &&
+          steps[1].contains("pattern") &&
+          steps[1]["pattern"] == json{{"String", " "}} &&
+          get_string_field(steps[1], "content", "") == kMetaMark) {
+        pre_tok_ = PreTokenizerType::Metaspace;
+        normalize_metaspace_ = true;
+        byte_fallback_ = get_bool_field(model, "byte_fallback", false);
+      }
+    }
+  }
+
   // Added / special tokens.
   if (j.contains("added_tokens") && j["added_tokens"].is_array()) {
     for (const auto &at : j["added_tokens"]) {
@@ -544,6 +576,8 @@ bool MlxTokenizer::Load(const std::filesystem::path &model_dir) {
     } catch (const std::exception &) {
     }
 
+    // A model can define a BOS ID without using it as a prompt prefix.
+    add_bos_token_ = get_bool_field(cfg, "add_bos_token", true);
     auto resolve_tok = [&](const char *key) -> std::string {
       if (!cfg.contains(key))
         return "";
@@ -711,7 +745,15 @@ MlxTokenizerResult MlxTokenizer::Encode(const std::string &text,
           // Unknown sub-token: try byte-fallback (emit byte-level token IDs).
           bool found_any = false;
           for (unsigned char b : sub) {
-            const std::string byte_str = ByteToUnicode(b);
+            std::string byte_str;
+            if (byte_fallback_) {
+              constexpr char kHex[] = "0123456789ABCDEF";
+              byte_str = "<0x00>";
+              byte_str[3] = kHex[b >> 4];
+              byte_str[4] = kHex[b & 15];
+            } else {
+              byte_str = ByteToUnicode(b);
+            }
             auto bit = vocab_.find(byte_str);
             if (bit != vocab_.end()) {
               result.ids.push_back(bit->second);
@@ -735,7 +777,7 @@ MlxTokenizerResult MlxTokenizer::Encode(const std::string &text,
 // ---------------------------------------------------------------------------
 
 std::string MlxTokenizer::Decode(const std::vector<int32_t> &ids,
-                                 bool skip_special) const {
+                                 bool skip_special, bool strip_prefix) const {
   if (!loaded_)
     return "";
 
@@ -745,7 +787,18 @@ std::string MlxTokenizer::Decode(const std::vector<int32_t> &ids,
       continue;
     if (id < 0 || id >= static_cast<int32_t>(id_to_token_.size()))
       continue;
-    combined += id_to_token_[id];
+    const auto &token = id_to_token_[id];
+    if (byte_fallback_ && token.size() == 6 &&
+        token.compare(0, 3, "<0x") == 0 && token.back() == '>') {
+      unsigned int byte = 0;
+      const auto parsed =
+          std::from_chars(token.data() + 3, token.data() + 5, byte, 16);
+      if (parsed.ec == std::errc{} && parsed.ptr == token.data() + 5) {
+        combined += static_cast<char>(byte);
+        continue;
+      }
+    }
+    combined += token;
   }
 
   if (pre_tok_ == PreTokenizerType::Metaspace) {
@@ -759,7 +812,7 @@ std::string MlxTokenizer::Decode(const std::vector<int32_t> &ids,
         result += ch;
     }
     // Strip the leading space that add_prefix_space inserted.
-    if (!result.empty() && result[0] == ' ')
+    if (strip_prefix && !result.empty() && result[0] == ' ')
       result.erase(0, 1);
     return result;
   }

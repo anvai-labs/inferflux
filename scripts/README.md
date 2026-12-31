@@ -1,5 +1,22 @@
 # Scripts
 
+For a warmed comparison of already running localhost servers, use
+`python3 scripts/benchmark_local_serving.py --help`. See the
+[workload and settings](../docs/LOCAL_SERVING.md) for the exact commands.
+The client supports fixed output, a mixed set with graded short answers,
+and 256- or 1,024-token inputs checked against the serving engine's usage.
+For the [TinyLlama regression check](../docs/LOCAL_SERVING.md#direct-generation-token-counts),
+add `--require-length` to fail on any response that misses its token
+limit or reports a different finish reason, including warmup responses.
+Use `python3 scripts/serving_memory.py --help` to monitor a WSL server
+process tree and the selected Windows GPU adapter. Its `report` command
+checks pass statistics and pairs each concurrency level with the samples
+from the corresponding request intervals. For a saved full-budget test,
+use `report trial/data.jsonl --require-length --expected-passes 4` for
+two client counts and two repeats. The report rechecks timed responses.
+Only the live client sees warmups. Keep raw responses
+and memory time series outside version control.
+
 Supported entry points:
 
 - `scripts/benchmark.sh`

@@ -62,6 +62,7 @@ std::string ReadAll(int fd) {
 
 class ToolStreamBackend final : public BackendInterface {
 public:
+  int prefill_calls{0};
   bool LoadModel(const std::filesystem::path &,
                  const LlamaBackendConfig &) override {
     return true;
@@ -73,6 +74,7 @@ public:
     return {};
   }
   PrefillResult Prefill(const std::string &, int) override {
+    ++prefill_calls;
     PrefillResult result;
     result.ok = true;
     result.n_past = 1;
@@ -86,7 +88,7 @@ public:
            const std::function<bool(const std::string &, const TokenLogprob *)>
                &on_chunk,
            const std::function<bool()> &, int, std::vector<TokenLogprob> *,
-           const std::vector<std::string> &) override {
+           const std::vector<std::string> &, int * = nullptr) override {
     const std::string text =
         R"(<think>plan</think>Before <tool_call>{"name":"read","arguments":{}}</tool_call> After)";
     if (on_chunk)
@@ -98,7 +100,8 @@ public:
                                               const TokenLogprob *)> &on_chunk,
                      const std::function<bool()> &stop, int top_n,
                      std::vector<TokenLogprob> *logprobs, int,
-                     const std::vector<std::string> &stop_sequences) override {
+                     const std::vector<std::string> &stop_sequences,
+                     int * = nullptr) override {
     return Generate("", max_tokens, on_chunk, stop, top_n, logprobs,
                     stop_sequences);
   }
@@ -178,6 +181,9 @@ TEST_CASE(
           static_cast<ssize_t>(request.size()));
   const auto response = ReadAll(client.fd);
   server.Stop();
+  // This backend has no llama.cpp sequence slots. Generation must use the
+  // common interface without attempting a phased llama.cpp prefill.
+  CHECK(backend->prefill_calls == 0);
   REQUIRE(response.find("HTTP/1.1 200 OK") != std::string::npos);
   if (mode != 0) {
     const std::string expected =
@@ -521,6 +527,7 @@ TEST_CASE("HttpServer admin cache endpoint includes memory payload",
           1);
 
   REQUIRE(body["memory"]["paged_kv"]["total_blocks"] == 16);
+  REQUIRE(body["memory"]["paged_kv"]["max_blocks"] == 16);
   REQUIRE(body["memory"]["paged_kv"]["used_blocks"] == 2);
   REQUIRE(body["memory"]["paged_kv"]["free_blocks"] == 14);
   REQUIRE(body["memory"]["paged_kv"]["page_size_bytes"] == 1024);

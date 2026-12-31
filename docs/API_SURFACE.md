@@ -49,7 +49,7 @@ graph TD
 | `/v1/admin/models` | `GET`, `POST`, `DELETE` | `admin` | List/load/unload models |
 | `/v1/admin/models/default` | `PUT` | `admin` | Set default model |
 | `/v1/admin/routing` | `GET`, `PUT` | `admin` | Capability fallback policy |
-| `/v1/admin/cache` | `GET` | `admin` | Prefix/KV cache status |
+| `/v1/admin/cache` | `GET` | `admin` | Prefix/KV cache status. `memory.paged_kv` includes current `total_blocks`, ceiling `max_blocks` and `used_blocks`. See [page growth](CONFIG_REFERENCE.md#kv-cache). |
 | `/v1/admin/cache/warm` | `POST` | `admin` | Seed cache entry |
 | `/v1/admin/pools` | `GET` | `admin` | Pool readiness plus scheduler and distributed KV transport state |
 
@@ -104,6 +104,12 @@ graph TD
   semantics once SSE completes), so clients and gateways pay one TCP handshake per streamed
   call. Keep-alive across streams is not implemented; connection pooling only helps
   non-streaming calls.
+- For text generation, `usage.completion_tokens` counts generated tokens
+  when the backend supplies that count. Encoding the returned text again
+  may give a different value, especially after stop-string trimming.
+  Ordinary text replies report `finish_reason: "length"` when the request
+  exhausts its token budget and `"stop"` for an earlier stop. See
+  [completion token accounting](Architecture.md#completion-token-accounting).
 - The `usage` object on `/v1/completions` and `/v1/chat/completions` carries per-request
   telemetry extensions alongside the OpenAI token counts (streaming sends them on the
   terminal usage frame when `stream_options.include_usage=true`):

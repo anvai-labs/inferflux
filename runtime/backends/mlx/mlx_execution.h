@@ -92,12 +92,15 @@ public:
   int SeqNPast(int seq_id) const;
 
 private:
+  // The public accessors are also available in builds without mlx-c.
+  const MlxWeightStore *weights_{nullptr};
+  int n_past_{0};
+
 #ifdef INFERFLUX_HAS_MLX
   int32_t Forward(const std::vector<int32_t> &token_ids,
                   const SamplingParams &sp, int logprob_top_n,
                   std::vector<TokenLogprob> *out_logprobs);
 
-  const MlxWeightStore *weights_{nullptr};
   MlxModelConfig config_;
   mlx_stream stream_{};
 
@@ -106,7 +109,6 @@ private:
   std::vector<mlx_array> key_cache_;
   std::vector<mlx_array> val_cache_;
 
-  int n_past_{0};
   bool initialized_{false};
 
   // Sampling state: PRNG + penalty lookback window.
@@ -129,6 +131,8 @@ private:
   int active_seq_{-1};
   std::unordered_map<int, SlotState> slots_;
 
+#endif
+
   // Save the current flat state back to slots_[active_seq_].  No-op when
   // active_seq_ == -1.  Leaves key_cache_/val_cache_ in a moved-from state
   // (re-resized to num_hidden_layers with null entries) so Forward() can be
@@ -139,7 +143,6 @@ private:
   // if a different slot is currently active.  Creates an empty slot if seq_id
   // is not yet in slots_.
   void LoadSlot(int seq_id);
-#endif
 };
 
 } // namespace inferflux

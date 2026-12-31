@@ -1,10 +1,37 @@
 #include <catch2/catch_amalgamated.hpp>
 
+#include "runtime/backends/llama/llama_context_config.h"
 #include "runtime/backends/llama/llama_cpp_backend.h"
 #include "runtime/disaggregated/kv_channel.h"
 #include "scheduler/request_batch.h"
 
 using namespace inferflux;
+
+TEST_CASE(
+    "Generation reserves one logits row per slot without shrinking prefill",
+    "[phased][generation_output]") {
+  LlamaBackendConfig config;
+  config.batch_size = 512;
+  config.max_parallel_sequences = 8;
+  auto params = llama_context_default_params();
+  ConfigureGenerationBatch(params, config);
+  REQUIRE(params.n_batch == 512);
+  REQUIRE(params.n_seq_max == 8);
+  REQUIRE(params.n_outputs_max == 8);
+  REQUIRE(params.n_outputs_max_per_seq == 1);
+
+  // llama.cpp always needs storage for at least n_seq_max rows, even
+  // when a single physical batch cannot fill every slot.
+  config.batch_size = 4;
+  ConfigureGenerationBatch(params, config);
+  REQUIRE(params.n_batch == 4);
+  REQUIRE(params.n_outputs_max == 8);
+
+  config.max_parallel_sequences = 0;
+  ConfigureGenerationBatch(params, config);
+  REQUIRE(params.n_seq_max == 1);
+  REQUIRE(params.n_outputs_max == 1);
+}
 
 // ---------------------------------------------------------------------------
 // PrefillResult struct

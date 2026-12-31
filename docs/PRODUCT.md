@@ -27,7 +27,7 @@ flowchart LR
 |---|---|
 | Strong today | API/admin/CLI contracts, backend/provider identity, policy-visible fallback, prefix/KV reuse, admin pools visibility, and operator observability |
 | Foundation now | Native loader detection, memory-first GGUF dequant policy, KV auto-tune planning/metrics, optional session leases, distributed ticket lifecycle, timeout debt, optional fail-closed generation admission, and stepwise native burst decode on the live phased path |
-| **Concurrency leadership (Sep 13)** | On the R9700 the wrapper meets or beats stock llama.cpp on every tested architecture (dense parity to +51% MoE at c=16); native CUDA leads the wrapper at c=16 on GGUF short completions (1.56x). Chat template auto-detection, repetition penalty, radix prefix cache, wave-gathering admission, greedy argmax fast path. Architecture: RAII, DIP, strategy pattern; full CPU test suite green. |
+| Local concurrency | [December R9700 and RTX results](LOCAL_SERVING.md) report throughput and response latency for each tested engine, model and client count. |
 
 ## 3) Modern Serving Posture
 
@@ -141,7 +141,7 @@ quadrantChart
 
 | Area | Current posture | Target posture |
 |---|---|---|
-| Throughput | improving; native GPU path leads the wrapper at c=16 on GGUF short completions; the safetensors decode gap vs vLLM/SGLang remains the tracked target | close sustained gap with GPU batching + KV reuse |
+| Throughput | Compare the [December local GGUF results](LOCAL_SERVING.md) and [historical CUDA measurements](benchmarks.md) within each workload. |
 | Hardware coverage | strong baseline | maintain parity across CUDA/ROCm/MPS/Vulkan/MLX/CPU |
 | Enterprise controls | strong | keep lead with strict contracts |
 | CI contract enforcement | moderate-to-strong | mandatory GPU behavioral gate |

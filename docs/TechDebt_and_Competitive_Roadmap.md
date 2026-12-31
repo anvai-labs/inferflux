@@ -1,5 +1,8 @@
 # InferFlux Tech Debt and Competitive Roadmap
 
+See [December local serving results](LOCAL_SERVING.md) for the recent
+R9700 and RTX 4000 Ada evaluation. The historical review below covers the September work.
+
 **Snapshot date:** September 7, 2026
 **Current overall grade:** B+
 
@@ -28,7 +31,7 @@ Open: width-1 decode tail during closed-loop EOS stagger (workload-
 
 | Dimension | Grade | Evidence |
 |---|---|---|
-| Vision and product coherence | A- | Server-first, dual-CUDA strategy; native path now leads llama.cpp at high concurrency on full precision (c=16: 1.56x, 2 runs) |
+| Vision and product coherence | A- | Server-first, dual-CUDA strategy; the September GGUF test measured 1.56× the wrapper throughput at 16 clients |
 | Capabilities | A- | Streaming, embeddings, logprobs, chat templates shared across formats, decode CUDA graphs + relay with kill switches, GGUF metadata API |
 | Scalability and economy | B+ | Safetensors 3.16x scaling (c=1→c=16, 2-run avg); decode graphs remove launch storms; memory footprint ~2.3x less than vLLM's pre-allocation |
 | Resource efficiency | A- | Memory-overhead campaign (Sep): GGUF overhead root-caused and fixed (-1.6 GB measured, #108/#109/#110); scratch aliasing, FlashDecode splits, KV budget tuning; known residuals tracked (#111-#113) |
@@ -52,9 +55,8 @@ only the state summary and deltas.
   +1,392 MB (was +3,006 MB pre-campaign).
 - **ROCm (R9700, Sep 13):** the "dropped out of WSL passthrough" note and
   the ~17-36 tok/s spot readings below were a misrouted-CPU-backend
-  artifact, not device throughput. The restored-device sweep shows the
-  wrapper meets or beats stock llama.cpp on every tested architecture
-  (dense parity to +51% MoE; 11,054/11,054 backend ops) — see
+  artifact, not device throughput. The September sweep measured 388 vs 391 tok/s
+  on Qwen3-14B and higher throughput for InferFlux on four other models. See
   [benchmarks](benchmarks.md) §ROCm and [COMPETITIVE_POSITIONING](COMPETITIVE_POSITIONING.md) §R.
 
 ## 3) Debt Register

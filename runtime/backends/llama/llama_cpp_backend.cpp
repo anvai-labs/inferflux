@@ -7,6 +7,7 @@
 #include "server/metrics/metrics.h"
 #include <cctype>
 
+#include "runtime/backends/llama/llama_context_config.h"
 #include "runtime/backends/llama/llama_device_placement.h"
 #include <llama.h>
 
@@ -435,11 +436,7 @@ bool LlamaCppBackend::LoadModel(const std::filesystem::path &model_path,
 
   llama_context_params ctx_params = llama_context_default_params();
   ctx_params.n_ctx = config.ctx_size;
-  ctx_params.n_batch = config.batch_size;
-  // Pre-allocate logit output rows for all concurrent sequences so that
-  // BatchDecodeStep() can call llama_get_logits_ith(ctx, i) correctly.
-  ctx_params.n_seq_max =
-      static_cast<uint32_t>(std::max(config.max_parallel_sequences, 1));
+  ConfigureGenerationBatch(ctx_params, config);
 
   // Wire Flash Attention (§2.7): set llama.cpp context parameter directly.
   // LLAMA_FLASH_ATTN_TYPE_ENABLED lets llama.cpp choose FA on any supported
@@ -680,7 +677,9 @@ std::string LlamaCppBackend::Generate(
         &on_chunk,
     const std::function<bool()> &should_stop, int logprob_top_n,
     std::vector<TokenLogprob> *out_logprobs,
-    const std::vector<std::string> &stop_seqs) {
+    const std::vector<std::string> &stop_seqs, int *out_generated_tokens) {
+  if (out_generated_tokens)
+    *out_generated_tokens = 0;
   BackendStateLock lock(backend_state_mutex_);
   log::Debug("llama_backend",
              "Generate() called: prompt_len=" + std::to_string(prompt.size()) +
@@ -909,6 +908,8 @@ std::string LlamaCppBackend::Generate(
     llama_perf_context_reset(context_);
   }
 
+  if (out_generated_tokens)
+    *out_generated_tokens = generated_count;
   return output;
 }
 
@@ -1227,7 +1228,9 @@ std::string LlamaCppBackend::Decode(
         &on_chunk,
     const std::function<bool()> &should_stop, int logprob_top_n,
     std::vector<TokenLogprob> *out_logprobs, int first_token,
-    const std::vector<std::string> &stop_seqs) {
+    const std::vector<std::string> &stop_seqs, int *out_generated_tokens) {
+  if (out_generated_tokens)
+    *out_generated_tokens = 0;
   BackendStateLock lock(backend_state_mutex_);
   if (!context_ || !vocab_ || n_past < 0) {
     return {};
@@ -1250,6 +1253,8 @@ std::string LlamaCppBackend::Decode(
           CollectLogprob(first_token, piece, logprob_top_n));
     }
     output += piece;
+    if (out_generated_tokens)
+      ++*out_generated_tokens;
     tokens_remaining--;
     std::string emit_ft;
     bool ft_stop = ApplyStop(piece, output, stop_seqs, &emit_ft);
@@ -1295,6 +1300,8 @@ std::string LlamaCppBackend::Decode(
       out_logprobs->push_back(CollectLogprob(token, piece, logprob_top_n));
     }
     output += piece;
+    if (out_generated_tokens)
+      ++*out_generated_tokens;
     std::string emit_piece;
     bool stop_triggered = ApplyStop(piece, output, stop_seqs, &emit_piece);
     if (on_chunk && !emit_piece.empty()) {
@@ -1357,6 +1364,10 @@ std::vector<LlamaCppBackend::BatchDecodeOutput>
 LlamaCppBackend::BatchDecodeStep(std::vector<BatchDecodeInput> &inputs) {
   BackendStateLock lock(backend_state_mutex_);
   if (!context_ || !vocab_ || inputs.empty()) {
+    return {};
+  }
+  if (inputs.size() > llama_n_seq_max(context_)) {
+    log::Error("llama_backend", "BatchDecodeStep: too many output rows");
     return {};
   }
   int n = static_cast<int>(inputs.size());
@@ -1495,7 +1506,7 @@ LlamaCppBackend::ExecuteUnifiedBatch(
   int requests_with_logits = 0;
   for (const auto &inp : inputs) {
     total_tokens += static_cast<int>(inp.tokens.size());
-    if (inp.request_logits) {
+    if (inp.request_logits && !inp.tokens.empty()) {
       requests_with_logits++;
     }
   }
@@ -1510,6 +1521,12 @@ LlamaCppBackend::ExecuteUnifiedBatch(
     return std::vector<UnifiedBatchOutput>(inputs.size());
   }
 
+  // llama.cpp asserts on output overflow. Reject it before touching the KV
+  // cache, independently of the (typically much larger) prompt token cap.
+  if (requests_with_logits > static_cast<int>(llama_n_seq_max(context_))) {
+    log::Error("llama_backend", "ExecuteUnifiedBatch: too many output rows");
+    return results;
+  }
   const int token_cap = EffectiveBatchTokenCap(context_, config_.batch_size);
   if (total_tokens > token_cap) {
     log::Error("llama_backend", "ExecuteUnifiedBatch: token batch exceeds cap "

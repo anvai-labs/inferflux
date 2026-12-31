@@ -87,6 +87,8 @@ public:
     float rope_freq_base{10000.0f};
     float rope_freq_scale{1.0f};
     int rope_dim{0};
+    runtime::cuda::native::RopeType rope_type{
+        runtime::cuda::native::RopeType::kNorm};
 
     // Model type
     std::string model_type; // "qwen2", "llama", etc.
