@@ -1,5 +1,8 @@
 # Testing prompt reuse across local servers
 
+For a comparison that holds the model constant across GPUs, see
+[Qwen2.5 3B on AMD and NVIDIA](QWEN25_GPU_COMPARISON.md).
+
 **Experimental.** Use this replay to check whether a server actually reused
 prompt tokens and how that affected throughput. A trie lookup alone cannot
 establish that the backend accepted the saved state.

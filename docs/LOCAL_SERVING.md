@@ -1,5 +1,9 @@
 # Local model serving on AMD and NVIDIA
 
+For a direct comparison with the repository's llama.cpp v1.3.0 pin,
+see [Qwen2.5 3B on the R9700 and RTX 4000 Ada](QWEN25_GPU_COMPARISON.md).
+The earlier measurements below include other models and server versions.
+
 On December 31, 2026, we ran short, non-streaming requests against
 InferFlux, [Ollama 0.40.26](https://github.com/ollama/ollama/releases/tag/v0.40.26)
 and the [standalone llama-server](https://github.com/ggml-org/llama.cpp/tree/60322a5ccada6cb80c3897ea6d7b9172fafb6e7c/tools/server)

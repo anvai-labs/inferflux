@@ -1,7 +1,18 @@
 # Competitive Positioning
 
-For the latest matched measurements on AMD and NVIDIA, see the
-[Qwen2.5 GPU comparison](QWEN25_GPU_COMPARISON.md).
+## Eight concurrent requests with llama.cpp v1.3.0
+
+In the [Qwen2.5 3B Q4_K_M comparison](QWEN25_GPU_COMPARISON.md#standalone-llama-server-at-eight-clients),
+InferFlux served new 1,024-token prompts with reuse disabled at **19.8%
+higher throughput on the R9700 and 22.8% higher on the RTX 4000 Ada**
+than standalone llama-server. Both served 32 output tokens per request.
+The p95 response time fell from 1.928 to 1.628 seconds on AMD and from
+1.756 to 1.438 seconds on NVIDIA. On each GPU, the two servers' sampled
+peaks were within 6 MiB of each other.
+
+Standalone llama-server was faster on short prompts and exact repeats
+with live reuse. These results cover two starts per configuration on
+one WSL2 workstation. They do not establish a general speed advantage.
 
 ## Historical comparison with Ollama and llama-server
 

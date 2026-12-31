@@ -5,20 +5,19 @@
 
 **Documentation: https://anvai-labs.github.io/inferflux/**
 
-**Why InferFlux?** Serve multiple clients on one GPU with continuous batching, admission control, prefix caching, authentication and Prometheus metrics. Throughput depends on model size, the backend and how many requests overlap. See the [local serving comparison](docs/LOCAL_SERVING.md) for measured rates and latency.
+**Why InferFlux?** Share one GPU across concurrent requests with continuous batching, admission control and prompt reuse. Inspect the selected backend, cache activity and memory usage with `inferctl` and Prometheus. [Compare AMD and NVIDIA on the same model](docs/QWEN25_GPU_COMPARISON.md).
 
 **Use cases:**
-- **Parallel email/document analysis** — 8 agents processing inboxes simultaneously on one RTX 4000
+- **Parallel document analysis** — summarize separate documents for multiple users
 - **Support agent routing** — real-time intent classification and response drafting at scale
 - **Market event scanning** — concurrent alert evaluation across multiple data feeds
 - **Cybersecurity** — parallel log analysis, threat detection, and anomaly scoring on edge devices
 - **IoT / video analytics** — edge inference for camera feeds, sensor fusion, real-time alerting
 - **Task orchestration** — multiple AI agents making independent decisions in parallel
 
-**Integration:** Drop-in replacement for any OpenAI-compatible client. Point `OPENAI_BASE_URL` at InferFlux and existing code works unchanged:
-- **[Victor](https://github.com/anvai-labs/victor)** — agentic AI framework with 24 providers. InferFlux as the local provider
+Connect clients using the [supported OpenAI-compatible endpoints](docs/API_SURFACE.md). Set the base URL and API key in your client.
+- **[Victor](https://github.com/anvai-labs/victor)** — use InferFlux as the local inference provider
 - **LangChain / LlamaIndex / openai-python** — use InferFlux as any OpenAI-compatible endpoint
-- **NVIDIA RTX 4000 Ada** — workstation GPUs serving quantized models from 3B dense to 30B MoE at high concurrency
 
 ```mermaid
 flowchart TD
@@ -43,49 +42,31 @@ flowchart TD
 
 ## Local serving benchmarks
 
-**Eight clients, short prompts.** Each cell shows aggregate output
-tokens/s and peak dedicated GPU MiB above idle. All servers used the
-same Q4_K_M file per row. InferFlux used llama.cpp on ROCm or CUDA.
+**At eight clients, the RTX 4000 Ada led on new 1,024-token prompts. The R9700 led on exact repeats with live reuse enabled.**
 
-| GPU · model | InferFlux | llama-server | Ollama 0.40.26 |
-| --- | ---: | ---: | ---: |
-| R9700 · Qwen4 35B-A3B | 164.39 / 21,274 | 59.77 / 21,360 | 65.62 / 21,288 |
-| R9700 · Qwen2.5 3B | 529.31 / 2,679 | 506.15 / 2,688 | 443.84 / 2,718 |
-| R9700 · TinyLlama 1.1B | 1021.92 / 1,154 | 1064.26 / 1,158 | 711.85 / 1,158 |
-| RTX 4000 Ada · Qwen2.5 3B | 473.37 / 2,684 | 466.40 / 2,690 | 462.95 / 2,688 |
-| RTX 4000 Ada · TinyLlama 1.1B | 1017.31 / 1,190 | 1146.87 / 1,194 | 885.32 / 1,190 |
+We served the same Qwen2.5 3B Instruct Q4_K_M file to eight concurrent
+clients on one workstation, using InferFlux with llama.cpp v1.3.0.
+Each cell gives **aggregate output tokens/s** followed by **p95 response time in seconds**.
 
-For Qwen4, InferFlux delivered **2.51× Ollama's throughput** with a
-similar GPU footprint. Cache settings changed the winner. Disabling
-llama-server's RAM prompt cache and context checkpoints raised it to
-**176.40 tokens/s at 21,337 MiB**, ahead of InferFlux. Standalone
-llama-server also led on TinyLlama in this short test.
+| Input per request | AMD R9700 | NVIDIA RTX 4000 Ada |
+| --- | ---: | ---: |
+| 40 tokens | 541.93 / 0.493 | 516.63 / 0.506 |
+| 256 tokens | 374.44 / 0.703 | 377.70 / 0.705 |
+| 1,024 tokens | 164.46 / 1.628 | 180.84 / 1.438 |
+| 1,024 tokens, exact repeat | 643.35 / 0.401 | 536.27 / 0.494 |
 
-With **1,024 input tokens** and eight clients on the R9700, Qwen4
-reached **45.21 tokens/s** on InferFlux versus 37.06 on llama-server
-with those caches disabled, 24.75 with standard cache settings and
-26.10 on Ollama. The respective peaks were 21,356, 21,407, 21,355 and
-21,299 MiB above idle. That comparison used 1,024 fixed scheduler pages.
-With [automatic page growth](docs/LOCAL_SERVING.md#automatic-page-growth),
-InferFlux reached **44.86 tokens/s** and grew to 585 host pages.
+The first three rows disable reuse. The last row reuses 1,023 prompt
+tokens per request from live slots. Each setting covers 32 responses
+across two server starts with 32 generated tokens per response.
 
-A [follow-up on the corrected build](docs/LOCAL_SERVING.md#timed-verification-after-the-token-fixes)
-measured 157.98 tokens/s on short Qwen4 prompts and 43.40 at 1,024
-tokens with eight clients. This run used automatic growth and a
-different client order. The competitor figures above come from the
-original comparison.
+[See the 1, 4 and 8 client results](docs/QWEN25_GPU_COMPARISON.md)
+for memory, standalone llama-server comparisons and reproduction steps.
+The [scheduler diagram](docs/Architecture.md#prompt-state-under-slot-pressure)
+shows how InferFlux reuses completed slots.
 
-We ran two warmed passes per setting on one WSL2 workstation, with
-16 short or eight padded requests per pass and 32 output tokens each.
-The [December 31 measurements](docs/LOCAL_SERVING.md)
-include the isolated Qwen4 build, per-pass rates, longer prompts, mixed
-tasks, native CUDA, p95 latency and host memory. The [architecture
-diagrams](docs/Architecture.md#local-phased-completion) show how InferFlux
-admits requests and sizes output buffers.
-
-[Historical benchmarks](docs/benchmarks.md) cover different models and
-workloads, including the September 16-client ROCm sweep and RTX 4000 Ada
-CUDA results. Compare measurements within the same test.
+[Earlier measurements](docs/LOCAL_SERVING.md) cover Ollama, Qwen4,
+TinyLlama and native CUDA. Their server versions and workloads differ
+from this comparison.
 
 ### Scheduling and deployment
 
@@ -105,12 +86,12 @@ CUDA results. Compare measurements within the same test.
 | Ops endpoints | `/livez`, `/readyz`, `/healthz`, `/metrics`, optional `/ui` |
 | OSS metadata | `LICENSE`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md` |
 
-## Current Reality
+## Backend capabilities
 
 | State | Reading |
 |---|---|
-| ROCm | [R9700 throughput and latency by model and client count](docs/LOCAL_SERVING.md) |
-| CUDA | Fused GEMV kernels, FlashAttention-2 and MMA decode. See [RTX 4000 Ada measurements](docs/LOCAL_SERVING.md). |
+| ROCm | [R9700 throughput and latency by client count](docs/QWEN25_GPU_COMPARISON.md) |
+| CUDA | RTX 4000 Ada results for [GGUF with llama_cpp_cuda](docs/QWEN25_GPU_COMPARISON.md) and [BF16 safetensors with native CUDA](docs/LOCAL_SERVING.md#native-bf16-safetensors-on-the-rtx-4000-ada) |
 | Strong today | API/admin/CLI contracts, backend identity, chat template rendering, GGUF metadata API, fairness, prefix cache |
 | Still open | Safetensors decode gap vs vLLM/SGLang (measured, profiled — see docs/benchmarks.md), native structured output |
 
@@ -118,9 +99,9 @@ CUDA results. Compare measurements within the same test.
 
 | Principle | Reading |
 |---|---|
-| Throughput | Continuous batching with wave-gathering admission keeps decode batches full |
-| Quality | Chat template auto-detected from GGUF metadata; greedy determinism verified; per-request sampling |
-| Memory | Quantized GGUF stays quantized; KV budgets sized per slot; honest slot lifecycle |
+| Throughput | Continuous batching can admit new requests as active requests finish |
+| Quality | Per-request sampling and [answer routing checks](docs/CACHE_BENCHMARK.md#check-that-replies-stay-with-their-requests). Wording can vary with the execution path. |
+| Memory | Per-slot KV budgets, bounded host checkpoints and [automatic page growth](docs/CONFIG_REFERENCE.md#kv-cache) |
 | Backend selection | `llama_cpp_*` for the broadest model coverage; native `inferflux_cuda` for first-party kernel work |
 
 ## 3-Minute Bring-Up
@@ -200,7 +181,7 @@ Architecture:
 
 ## Quick Links
 
-- Benchmarks: [docs/benchmarks.md](docs/benchmarks.md)
+- [Qwen2.5 serving benchmarks](docs/QWEN25_GPU_COMPARISON.md)
 - Configuration: [config/server.yaml](config/server.yaml)
 - Build: [scripts/build.sh](scripts/build.sh)
 - Tests: `ctest --test-dir build`

@@ -22,25 +22,31 @@ flowchart LR
 
 ## Measured results
 
-On the R9700 at eight clients, short Qwen4 requests averaged **164.39
-output tokens/s** on InferFlux, 65.62 on Ollama and 59.77 on llama-server.
-Disabling llama-server's RAM prompt cache and checkpoints raised it to
-176.40. The optimized InferFlux build used 339 MiB less dedicated GPU
-memory than its predecessor in this test. On the 1,024-token Qwen4
-workload, InferFlux led at 45.21 tokens/s compared with 37.06 for the
-faster llama-server configuration. See [host page sizing](CONFIG_REFERENCE.md#kv-cache)
-for the admission limits behind these measurements.
+**At eight clients, the RTX 4000 Ada led on new 1,024-token prompts. The R9700 led on exact repeats with live reuse enabled.**
 
-The [December comparison](LOCAL_SERVING.md) covers Qwen4 on AMD and
-Qwen2.5 and TinyLlama on AMD and NVIDIA. It reports latency, memory
-and throughput for short, 256-token and 1,024-token inputs, with separate
-mixed tasks and native CUDA results. A [later verification](LOCAL_SERVING.md#timed-verification-after-the-token-fixes)
-on the corrected InferFlux build includes four- and eight-client rates
-and memory usage for each provider.
+We served the same Qwen2.5 3B Instruct Q4_K_M file to eight concurrent
+clients on one workstation, using InferFlux with llama.cpp v1.3.0.
+Each cell gives **aggregate output tokens/s** followed by **p95 response time in seconds**.
 
-The [September benchmarks](benchmarks.md) cover the older 16-client
-R9700 sweep and RTX 4000 Ada results. Workloads, models and backends
-differ between campaigns.
+| Input per request | AMD R9700 | NVIDIA RTX 4000 Ada |
+| --- | ---: | ---: |
+| 40 tokens | 541.93 / 0.493 | 516.63 / 0.506 |
+| 256 tokens | 374.44 / 0.703 | 377.70 / 0.705 |
+| 1,024 tokens | 164.46 / 1.628 | 180.84 / 1.438 |
+| 1,024 tokens, exact repeat | 643.35 / 0.401 | 536.27 / 0.494 |
+
+The first three rows disable reuse. The last row reuses 1,023 prompt
+tokens per request from live slots. Each setting covers 32 responses
+across two server starts with 32 generated tokens per response.
+
+[See the 1, 4 and 8 client results](QWEN25_GPU_COMPARISON.md)
+for memory, standalone llama-server comparisons and reproduction steps.
+The [scheduler diagram](Architecture.md#prompt-state-under-slot-pressure)
+shows how InferFlux reuses completed slots.
+
+[Earlier multi-model comparisons](LOCAL_SERVING.md) include Ollama and
+native CUDA. See the [cache study](CACHE_BENCHMARK.md) for hybrid Qwen4
+checkpoints and the [archive](benchmarks.md) for earlier releases.
 
 ## Scheduling and operations
 
