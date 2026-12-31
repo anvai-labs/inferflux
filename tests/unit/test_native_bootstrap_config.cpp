@@ -1,6 +1,7 @@
 #include <catch2/catch_amalgamated.hpp>
 
-// Pure env parsing — no CUDA symbols; compiled on CPU CI too.
+// Host-side configuration and model layout decisions run on CPU CI too.
+#include "runtime/backends/cuda/native/model_loader.h"
 #include "runtime/backends/cuda/native/native_bootstrap_config.h"
 #include "support/scoped_env.h"
 
@@ -9,6 +10,16 @@
 
 namespace inferflux {
 using test::ScopedEnvVar;
+
+TEST_CASE("Native RoPE follows the checkpoint query and key layout",
+          "[native_bootstrap][rope_layout]") {
+  using namespace runtime::cuda::native;
+  CHECK(InferRopeType("llama") == RopeType::kNorm);
+  CHECK(InferSafetensorsRopeType("llama") == RopeType::kNeox);
+  CHECK(InferSafetensorsRopeType("LlamaForCausalLM") == RopeType::kNeox);
+  CHECK(InferRopeType("qwen2") == RopeType::kNeox);
+  CHECK(InferSafetensorsRopeType("qwen2") == RopeType::kNeox);
+}
 
 TEST_CASE("NativeBootstrapConfig: uses hinted KV precision and default sizing",
           "[native_bootstrap]") {

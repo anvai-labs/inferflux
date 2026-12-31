@@ -116,9 +116,15 @@ TEST_CASE("MlxBackend PrefillPartial falls back gracefully without engine",
 TEST_CASE("MlxBackend Decode falls back gracefully without engine",
           "[mlx_backend_phased]") {
   MlxBackend backend;
-  // Should return empty string without crashing.
-  std::string out = backend.Decode(0, 0, 5, {}, {}, 0, nullptr, -1, {});
+  int generated = -1;
+  const auto out =
+      backend.Decode(0, 0, 5, {}, {}, 0, nullptr, -1, {}, &generated);
   REQUIRE(out.empty());
+  CHECK(generated == 0);
+  generated = -1;
+  CHECK(
+      backend.Generate("test", 5, {}, {}, 0, nullptr, {}, &generated).empty());
+  CHECK(generated == 0);
 }
 
 TEST_CASE("MlxBackend FreeSequence does not crash without engine",

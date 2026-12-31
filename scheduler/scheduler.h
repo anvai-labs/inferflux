@@ -80,6 +80,14 @@ public:
     int batch_accumulation_ms; // Max wait time after first work item arrives
     SchedulerBatchPolicy batch_policy{SchedulerBatchPolicy::kPriorityAge};
     int decode_burst_tokens{0};
+    bool decode_refill{false};
+    bool interleave_refill_prefill{false};
+    bool batch_refill_prefill{false};
+    // Maximum later prompt admissions while this request decodes. Zero is
+    // unlimited.
+    int max_decode_refill_requests{0};
+    // Positive values allow one replacement per N completed decode steps.
+    int min_decode_steps_per_refill{0};
     int chunked_prefill_tokens{512};
     double mixed_prefill_budget_ratio{1.0};
     SessionHandleConfig session_handles{};
@@ -163,6 +171,9 @@ private:
     // True until the promise is satisfied; guards double set_value when a
     // dying worker loop drains the queues (FailAllQueuedLocked).
     bool promise_valid{true};
+    // Cold full batches can displace the entire prefix cache on admission.
+    bool allow_prefix_donation{true};
+    std::size_t refill_requests_seen{0};
     std::chrono::steady_clock::time_point enqueue_time;
     int priority{0};
     int priority_level{0};
@@ -179,6 +190,20 @@ private:
 private:
   void WorkerLoop();
   void ProcessBatch(BatchSelection selection);
+  using PendingList = std::vector<std::shared_ptr<PendingRequest>>;
+  struct StandalonePrefill;
+  void FinishStandalonePrefill(StandalonePrefill &row,
+                               PrefillResult result = {});
+  void RunRefillPrefills(std::vector<StandalonePrefill> &rows);
+  PendingList PrepareBatch(BatchSelection selection, std::size_t active);
+  // Returns true once a selection has consumed a refill opportunity.
+  bool RefillLocalBatch(std::vector<InferenceRequest *> &rows,
+                        PendingList &owners, PendingList &deferred,
+                        const std::shared_ptr<LlamaCppBackend> &backend);
+  void
+  CompleteLocalRequest(const std::shared_ptr<PendingRequest> &pending,
+                       InferenceResult result,
+                       std::vector<std::shared_ptr<PendingRequest>> &requeue);
   void DecodeWorkerLoop();
   void StartDecodeWorkers();
   void StopDecodeWorkers();
@@ -219,7 +244,12 @@ private:
     std::chrono::steady_clock::time_point retired_at;
   };
 
-  BatchSelection BuildBatchLocked();
+  struct RefillBudget {
+    std::size_t slots;
+    std::size_t reserved_tokens;
+    const std::string &model;
+  };
+  BatchSelection BuildBatchLocked(const RefillBudget *refill = nullptr);
 
   // Swapping logic (§P1c).
   bool TrySwapIn(InferenceRequest &inf);

@@ -39,7 +39,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -62,6 +64,19 @@ std::size_t ParsePositiveSize(const std::string &text) {
   } catch (const std::exception &) {
   }
   return 0;
+}
+
+void OverrideNonnegativeInt(const char *name, int &target) {
+  if (const char *text = std::getenv(name)) {
+    try {
+      std::size_t consumed = 0;
+      const int value = std::stoi(text, &consumed);
+      if (value >= 0 && text[consumed] == '\0')
+        target = value;
+    } catch (const std::exception &) {
+      // Preserve the configured value on malformed overrides.
+    }
+  }
 }
 
 std::vector<ModelConfig> ParseModelsEnv(const std::string &raw) {
@@ -229,7 +244,8 @@ int main(int argc, char **argv) {
   int speculative_chunk_size = 4;
   std::string nvme_offload_path;
   std::string opa_endpoint;
-  std::size_t paged_kv_pages = 32;
+  std::optional<std::size_t> paged_kv_pages;
+  std::optional<std::size_t> paged_kv_max_pages;
   std::string paged_kv_policy = "lru";
   std::size_t nvme_writer_workers = 1;
   std::size_t nvme_writer_queue_depth = 256;
@@ -494,6 +510,9 @@ int main(int argc, char **argv) {
           if (config["runtime"]["paged_kv"]["cpu_pages"])
             paged_kv_pages =
                 config["runtime"]["paged_kv"]["cpu_pages"].as<std::size_t>();
+          if (config["runtime"]["paged_kv"]["max_cpu_pages"])
+            paged_kv_max_pages = config["runtime"]["paged_kv"]["max_cpu_pages"]
+                                     .as<std::size_t>();
           if (config["runtime"]["paged_kv"]["eviction"])
             paged_kv_policy =
                 config["runtime"]["paged_kv"]["eviction"].as<std::string>();
@@ -531,6 +550,21 @@ int main(int argc, char **argv) {
             scheduler_config.batch_accumulation_ms =
                 std::max(0, scheduler_node["batch_accumulation_ms"].as<int>());
           }
+          if (scheduler_node["decode_refill"])
+            scheduler_config.decode_refill =
+                scheduler_node["decode_refill"].as<bool>();
+          if (scheduler_node["batch_refill_prefill"])
+            scheduler_config.batch_refill_prefill =
+                scheduler_node["batch_refill_prefill"].as<bool>();
+          if (scheduler_node["interleave_refill_prefill"])
+            scheduler_config.interleave_refill_prefill =
+                scheduler_node["interleave_refill_prefill"].as<bool>();
+          if (scheduler_node["min_decode_steps_per_refill"])
+            scheduler_config.min_decode_steps_per_refill = std::max(
+                0, scheduler_node["min_decode_steps_per_refill"].as<int>());
+          if (scheduler_node["max_decode_refill_requests"])
+            scheduler_config.max_decode_refill_requests = std::max(
+                0, scheduler_node["max_decode_refill_requests"].as<int>());
           if (scheduler_node["decode_burst_tokens"]) {
             scheduler_config.decode_burst_tokens =
                 std::max(0, scheduler_node["decode_burst_tokens"].as<int>());
@@ -767,6 +801,13 @@ int main(int argc, char **argv) {
       paged_kv_pages = pages_value;
     }
   }
+  if (const char *limit = std::getenv("INFERFLUX_KV_MAX_CPU_PAGES")) {
+    const std::string text(limit);
+    paged_kv_max_pages =
+        text.find_first_not_of("0123456789") == std::string::npos
+            ? ParsePositiveSize(text)
+            : 0;
+  }
   if (const char *env_kv_policy = std::getenv("INFERFLUX_KV_EVICTION")) {
     paged_kv_policy = env_kv_policy;
   }
@@ -971,6 +1012,17 @@ int main(int argc, char **argv) {
       scheduler_config.batch_accumulation_ms = static_cast<int>(accumulation);
     }
   }
+  if (const char *batch = std::getenv("INFERFLUX_SCHED_BATCH_REFILL_PREFILL"))
+    scheduler_config.batch_refill_prefill = ParseBool(batch);
+  if (const char *mix =
+          std::getenv("INFERFLUX_SCHED_INTERLEAVE_REFILL_PREFILL"))
+    scheduler_config.interleave_refill_prefill = ParseBool(mix);
+  if (const char *refill = std::getenv("INFERFLUX_SCHED_DECODE_REFILL"))
+    scheduler_config.decode_refill = ParseBool(refill);
+  OverrideNonnegativeInt("INFERFLUX_SCHED_MAX_DECODE_REFILL_REQUESTS",
+                         scheduler_config.max_decode_refill_requests);
+  OverrideNonnegativeInt("INFERFLUX_SCHED_MIN_DECODE_STEPS_PER_REFILL",
+                         scheduler_config.min_decode_steps_per_refill);
   if (const char *env_decode_burst_tokens =
           std::getenv("INFERFLUX_SCHED_DECODE_BURST_TOKENS")) {
     try {
@@ -1129,14 +1181,27 @@ int main(int argc, char **argv) {
   if (normalized_policy == "clock") {
     policy = inferflux::PagedKVCache::EvictionPolicy::kClock;
   }
-  std::size_t cache_pages = paged_kv_pages == 0 ? 32 : paged_kv_pages;
+  // An explicit cpu_pages remains a hard budget unless growth is opted in.
+  // With neither key set start at 32 pages and allow 16 MiB of primary data.
+  const auto initial = paged_kv_pages.value_or(0) == 0 ? 32 : *paged_kv_pages;
+  const auto max_pages =
+      paged_kv_max_pages.value_or(paged_kv_pages ? initial : 1024);
+  const auto cache_pages =
+      paged_kv_pages ? initial : std::min(initial, max_pages);
+  if (max_pages == 0 || max_pages < cache_pages ||
+      max_pages > std::numeric_limits<int>::max() / 2) {
+    inferflux::log::Error("server",
+                          "runtime.paged_kv.max_cpu_pages must be positive, at "
+                          "least cpu_pages, and fit the swap handle range");
+    return 1;
+  }
   auto cache = std::make_shared<inferflux::PagedKVCache>(
-      cache_pages, /*page_size_bytes=*/16384, policy);
+      cache_pages, /*page_size_bytes=*/16384, policy, max_pages);
   cache->ConfigureAsyncWriter(nvme_writer_workers, nvme_writer_queue_depth);
   if (!nvme_offload_path.empty()) {
     cache->SetOffloadPath(nvme_offload_path);
   }
-  std::cout << "Paged KV cache pages: " << cache_pages
+  std::cout << "Paged KV cache pages: " << cache_pages << " max=" << max_pages
             << " eviction=" << normalized_policy << std::endl;
   inferflux::BackendFactory::SetExposurePolicy(
       {backend_prefer_inferflux, backend_allow_llama_cpp_fallback,
@@ -1191,6 +1256,18 @@ int main(int argc, char **argv) {
           std::to_string(scheduler_config.batch_accumulation_ms) + ", policy=" +
           inferflux::SchedulerBatchPolicyToString(
               scheduler_config.batch_policy) +
+          ", decode_refill=" +
+          std::string(scheduler_config.decode_refill ? "true" : "false") +
+          ", max_decode_refill_requests=" +
+          std::to_string(scheduler_config.max_decode_refill_requests) +
+          ", min_decode_steps_per_refill=" +
+          std::to_string(scheduler_config.min_decode_steps_per_refill) +
+          ", batch_refill_prefill=" +
+          std::string(scheduler_config.batch_refill_prefill ? "true"
+                                                            : "false") +
+          ", interleave_refill_prefill=" +
+          std::string(scheduler_config.interleave_refill_prefill ? "true"
+                                                                 : "false") +
           ", decode_burst_tokens=" +
           std::to_string(scheduler_config.decode_burst_tokens) +
           ", chunked_prefill_tokens=" +
@@ -1708,7 +1785,8 @@ int main(int argc, char **argv) {
   {
     inferflux::StartupAdvisorContext advisor_ctx;
     // Snapshot loaded models.
-    for (const auto &mi : router->ListModels()) {
+    const auto loaded_models = router->ListModels();
+    for (const auto &mi : loaded_models) {
       inferflux::AdvisorModelInfo am;
       am.id = mi.id;
       am.path = mi.path;
@@ -1725,6 +1803,31 @@ int main(int argc, char **argv) {
         am.file_size_bytes = static_cast<std::uint64_t>(fsize);
       // Detect quantization from filename for accurate memory calculations
       am.quantization = inferflux::DetectQuantization(am.path, am.format);
+      am.quantization_string =
+          inferflux::GetQuantizationString(am.quantization);
+      const auto &placement = mi.placement;
+      const auto &meta = mi.gguf;
+      // The slot advisor models a single uniform dense cache. Hybrid or
+      // quantized caches cannot use the same bytes-per-token formula.
+      if (loaded_models.size() == 1 && placement.state == "verified_weights" &&
+          placement.max_parallel_sequences > 0 && placement.context_size > 0 &&
+          placement.context_size % placement.max_parallel_sequences == 0 &&
+          placement.kv_cache_type == "f16" && !mi.is_moe &&
+          (meta.architecture == "llama" || meta.architecture == "qwen2") &&
+          meta.num_kv_heads > 0) {
+        const int per_sequence =
+            placement.context_size / placement.max_parallel_sequences;
+        const auto bytes = inferflux::CalculatePerSlotKvSize(
+            per_sequence, meta.embedding_length, meta.num_layers,
+            meta.num_heads, sizeof(std::uint16_t), meta.num_kv_heads);
+        if (bytes > 0) {
+          am.estimated_loaded_size_bytes = placement.gpu_weight_bytes;
+          advisor_ctx.config.max_parallel_sequences =
+              placement.max_parallel_sequences;
+          advisor_ctx.config.n_ctx = per_sequence;
+          advisor_ctx.config.sequence_slot_bytes = bytes;
+        }
+      }
       advisor_ctx.models.push_back(am);
     }
     // Probe GPU (post-model-load to get real free VRAM).
@@ -1739,7 +1842,7 @@ int main(int argc, char **argv) {
     advisor_ctx.config.phase_overlap_enabled = cuda_phase_overlap_scaffold;
     advisor_ctx.config.max_batch_size = scheduler_config.max_batch_size;
     advisor_ctx.config.max_batch_tokens = scheduler_config.max_batch_tokens;
-    advisor_ctx.config.kv_cpu_pages = paged_kv_pages;
+    advisor_ctx.config.kv_cpu_pages = max_pages;
     advisor_ctx.config.prefer_inferflux = backend_prefer_inferflux;
     advisor_ctx.config.allow_llama_cpp_fallback =
         backend_allow_llama_cpp_fallback;

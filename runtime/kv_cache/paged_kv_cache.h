@@ -21,10 +21,17 @@ struct KVPage {
 
 class PagedKVCache {
 public:
+  static constexpr std::size_t kTokensPerBlock = 16;
+  // Each live prompt also needs a page for the first decode step.
+  static constexpr std::size_t PromptBlocks(std::size_t tokens) {
+    return tokens / kTokensPerBlock + (tokens % kTokensPerBlock != 0) + 1;
+  }
+
   enum class EvictionPolicy { kLRU, kClock };
 
   struct UsageSnapshot {
     std::size_t total_blocks{0};
+    std::size_t max_blocks{0};
     std::size_t used_blocks{0};
     std::size_t free_blocks{0};
     std::size_t page_size_bytes{0};
@@ -35,10 +42,14 @@ public:
   };
 
   explicit PagedKVCache(std::size_t pages, std::size_t page_size_bytes,
-                        EvictionPolicy policy = EvictionPolicy::kLRU);
+                        EvictionPolicy policy = EvictionPolicy::kLRU,
+                        std::size_t max_pages = 0);
 
   int ReservePage();
   std::vector<int> ReserveBlocks(std::size_t n);
+  // Grow within the configured limit before swapping. A capacity miss
+  // returns an empty vector and leaves all page ownership unchanged.
+  std::vector<int> TryReserveBlocks(std::size_t n);
   void ReleasePage(int page_id);
   void ReleaseBlocks(const std::vector<int> &blocks);
 
@@ -66,6 +77,8 @@ public:
   std::size_t PageSizeBytes() const { return page_size_bytes_; }
 
 private:
+  const std::size_t initial_pages_;
+  const std::size_t max_pages_;
   std::size_t page_size_bytes_;
   mutable std::vector<KVPage> pages_;
   // Secondary storage tier in Host RAM for swapped blocks (§P1c).

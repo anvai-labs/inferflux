@@ -89,7 +89,7 @@ struct AdvisorConfig {
   // NEW: Sequence slot configuration
   int max_parallel_sequences{128};      // Current configured value
   int n_ctx{2048};                      // Current context window
-  std::uint64_t sequence_slot_bytes{0}; // Actual KV per slot
+  std::uint64_t sequence_slot_bytes{0}; // Estimated KV bytes per sequence
 };
 
 // Memory allocation recommendation
@@ -147,10 +147,11 @@ std::string GetQuantizationString(QuantizationType q);
 // NEW: Estimate loaded model size from file size and quantization
 std::uint64_t EstimateLoadedModelSize(const AdvisorModelInfo &model);
 
-// NEW: Calculate per-slot KV cache size
+// Dense attention with uniform head dimensions. The element size is for
+// one scalar. Zero KV heads denotes ordinary multi-head attention.
 std::uint64_t
 CalculatePerSlotKvSize(int n_ctx, int hidden_dim, int n_layers, int n_heads,
-                       size_t element_size = sizeof(float) * 2 // K + V
-);
+                       size_t element_size = sizeof(std::uint16_t),
+                       int n_kv_heads = 0);
 
 } // namespace inferflux

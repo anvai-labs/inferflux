@@ -39,8 +39,9 @@ std::string HFTokenizer::Detokenize(const std::vector<int> &tokens) const {
 }
 
 std::string HFTokenizer::TokenToString(int token_id) const {
+  // A single streamed piece can start with a real word boundary.
   return inner_.Decode({static_cast<int32_t>(token_id)},
-                       /*skip_special=*/false);
+                       /*skip_special=*/false, /*strip_prefix=*/false);
 }
 
 bool HFTokenizer::IsSpecialToken(int token_id) const {

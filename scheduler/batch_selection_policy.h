@@ -1,10 +1,20 @@
 #pragma once
 
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 
 namespace inferflux {
 
 enum class SchedulerBatchPolicy;
+
+// How long the prefill worker may still wait after observing its queue.
+// Kept separate from ranking so every scoring policy uses the same budget.
+std::chrono::steady_clock::duration
+RemainingBatchWait(std::chrono::milliseconds window,
+                   std::chrono::steady_clock::duration age, std::size_t queued,
+                   std::size_t target);
 
 // Input data for scoring a single pending request.
 struct ScoringItem {

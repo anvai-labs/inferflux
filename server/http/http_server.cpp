@@ -26,6 +26,7 @@
 #include <ws2tcpip.h>
 #pragma comment(lib, "ws2_32.lib")
 #define SHUT_RDWR SD_BOTH
+#define SHUT_RD SD_RECEIVE
 inline int inferflux_close_socket(int fd) { return ::closesocket(fd); }
 #else
 #include <arpa/inet.h>
@@ -1476,6 +1477,31 @@ static int BindListener(const std::string &host, int port) {
   return fd;
 }
 
+// Serialize registration, shutdown and removal under the same lock. A
+// descriptor cannot be closed and recycled while Stop is waking it.
+class HttpServer::PendingRead {
+public:
+  PendingRead(HttpServer &server, int fd) : server_(server), fd_(fd) {
+    std::lock_guard<std::mutex> lock(server_.queue_mutex_);
+    if (!server_.stopping_reads_)
+      registered_ = server_.pending_reads_.insert(fd_).second;
+  }
+  ~PendingRead() {
+    if (registered_) {
+      std::lock_guard<std::mutex> lock(server_.queue_mutex_);
+      server_.pending_reads_.erase(fd_);
+    }
+  }
+  PendingRead(const PendingRead &) = delete;
+  PendingRead &operator=(const PendingRead &) = delete;
+  explicit operator bool() const { return registered_; }
+
+private:
+  HttpServer &server_;
+  int fd_;
+  bool registered_{false};
+};
+
 bool HttpServer::Start() {
   if (running_) {
     return true;
@@ -1526,6 +1552,7 @@ bool HttpServer::Start() {
   if (listener_count_ > 0) {
     server_fd_.store(listeners_[0].fd.load());
   }
+  stopping_reads_ = false;
   running_ = true;
   // Start worker threads.
   for (int i = 0; i < num_workers_; ++i) {
@@ -1539,10 +1566,15 @@ bool HttpServer::Start() {
 }
 
 void HttpServer::Stop() {
-  if (!running_) {
-    return;
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    if (stopping_reads_ || (!running_ && workers_.empty()))
+      return;
+    running_ = false;
+    stopping_reads_ = true;
+    for (const int fd : pending_reads_)
+      ::shutdown(fd, SHUT_RD);
   }
-  running_ = false;
   // Close every listening socket to unblock the accept() calls.
   for (int i = 0; i < listener_count_; ++i) {
     int fd = listeners_[i].fd.exchange(-1);
@@ -1552,12 +1584,6 @@ void HttpServer::Stop() {
     }
   }
   server_fd_.store(-1);
-#ifdef _WIN32
-  if (wsa_initialized_) {
-    WSACleanup();
-    wsa_initialized_ = false;
-  }
-#endif
   // Wake all worker threads.
   queue_cv_.notify_all();
   for (int i = 0; i < listener_count_; ++i) {
@@ -1578,6 +1604,12 @@ void HttpServer::Stop() {
     client_queue_.pop();
     CloseSession(session);
   }
+#ifdef _WIN32
+  if (wsa_initialized_) {
+    WSACleanup();
+    wsa_initialized_ = false;
+  }
+#endif
 }
 
 void HttpServer::WorkerLoop() {
@@ -1685,7 +1717,11 @@ void HttpServer::AcceptLoop(Listener &listener) {
         }
         SSL_set_fd(ssl, client_fd);
         ScopedSocketSignals socket_signals(client_fd);
-        if (!socket_signals.ready() || SSL_accept(ssl) != 1) {
+        const bool accepted = [&] {
+          PendingRead read(*this, client_fd);
+          return read && socket_signals.ready() && SSL_accept(ssl) == 1;
+        }();
+        if (!accepted) {
           // TLS handshake failures were silent historically; on the dedicated
           // HTTPS listener they are the operator's primary misconfiguration
           // signal (wrong CA, wrong SNI probe, plaintext probe), so log them.
@@ -2900,6 +2936,7 @@ void HttpServer::HandleClient(ClientSession &session) {
             {"max_sequences", inferflux_cuda_kv_memory.max_sequences}}},
           {"paged_kv",
            {{"total_blocks", static_cast<int64_t>(paged_kv_usage.total_blocks)},
+            {"max_blocks", static_cast<int64_t>(paged_kv_usage.max_blocks)},
             {"used_blocks", static_cast<int64_t>(paged_kv_usage.used_blocks)},
             {"free_blocks", static_cast<int64_t>(paged_kv_usage.free_blocks)},
             {"page_size_bytes",
@@ -4299,6 +4336,9 @@ bool HttpServer::SendAll(ClientSession &session, const std::string &payload) {
 
 ssize_t HttpServer::Receive(ClientSession &session, char *buffer,
                             std::size_t length) {
+  PendingRead read(*this, session.fd);
+  if (!read)
+    return -1;
   if (session.ssl) {
     ScopedSocketSignals socket_signals(session.fd);
     if (!socket_signals.ready()) {

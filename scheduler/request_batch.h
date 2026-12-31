@@ -276,6 +276,12 @@ struct InferenceRequest {
   ResponseFormatState response_format{};
   ExecutionState execution{};
   FairnessState fairness{};
+
+  // Compare cumulative generation against the original request budget.
+  // Finishing an individual fairness slice does not exhaust that budget.
+  bool ReachedTokenLimit() const {
+    return max_tokens > 0 && fairness.total_completion_tokens >= max_tokens;
+  }
 };
 
 // RequestBatch groups requests that will execute together in a single

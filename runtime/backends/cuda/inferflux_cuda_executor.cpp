@@ -297,6 +297,7 @@ ConvertModelInfo(const inferflux::runtime::cuda::native::ModelInfo &info) {
   cfg.rope_freq_base = info.rope_freq_base;
   cfg.rope_freq_scale = info.rope_freq_scale;
   cfg.rope_dim = info.rope_dim;
+  cfg.rope_type = info.rope_type;
   cfg.model_type = info.model_type;
   cfg.activation = info.activation;
   cfg.torch_dtype = info.torch_dtype;
@@ -581,6 +582,9 @@ bool SafetensorsLoader::ParseConfig(const std::string &config_path) {
         config_.model_type = archs[0];
       }
     }
+
+    config_.rope_type =
+        runtime::cuda::native::InferSafetensorsRopeType(config_.model_type);
 
     // Activation
     if (config.contains("hidden_act")) {
@@ -2014,12 +2018,8 @@ bool InferfluxCudaExecutor::InitializeNativePipeline() {
     return false;
   }
 
-  // 6. Load tokenizer. Use llama.cpp's proven tokenizer (LlamaTokenizer) for
-  // Encode/Decode — it handles all regex-based pre-tokenization patterns
-  // (GPT-2, Qwen2, LLaMA-3, etc.) correctly. The GGUF metadata tokenizer
-  // (GGUFTokenizer) is used only for chat template rendering via
-  // NativeFormatChat(), where its strategy-based renderer (ChatML/Llama/
-  // Mistral/Gemma) is the authoritative path.
+  // 6. The tokenizer factory selects the implementation from the model
+  // format and logs its choice independently of the execution backend.
   {
     tokenizer_.reset();
     const std::string tokenizer_path =
@@ -2033,8 +2033,9 @@ bool InferfluxCudaExecutor::InitializeNativePipeline() {
                      tokenizer_path);
       return false;
     }
-    log::Info("inferflux_cuda_executor",
-              "Initialized tokenizer (llama.cpp) for model: " + tokenizer_path);
+    log::Info("inferflux_cuda_executor", "Initialized tokenizer for " +
+                                             model_format +
+                                             " model: " + tokenizer_path);
 
     // Initialize GGUF chat template renderer for NativeFormatChat(). This is
     // separate from the main tokenizer — it only renders chat messages into

@@ -44,6 +44,21 @@ TEST_CASE("Capacity eviction decision counters render",
                        "\"cpu\"} 1\n") != std::string::npos);
 }
 
+TEST_CASE("Phased execution accumulates separate microsecond counters",
+          "[metrics][paced_refill]") {
+  inferflux::MetricsRegistry registry;
+  registry.RecordPhasedTime(1.25, 0.125, 0.002);
+  registry.RecordPhasedTime(0.25, 0.0, 0.001);
+  const auto output = registry.RenderPrometheus();
+  const std::string key = "inferflux_scheduler_phased_time_us_total{phase=";
+  CHECK(output.find(key + "\"backend\"} 1500\n") != std::string::npos);
+  CHECK(output.find(key + "\"admission\"} 125\n") != std::string::npos);
+  CHECK(output.find(key + "\"other\"} 3\n") != std::string::npos);
+  registry.Reset();
+  CHECK(registry.RenderPrometheus().find(key + "\"backend\"} 0\n") !=
+        std::string::npos);
+}
+
 TEST_CASE("MetricsRegistry default backend is cpu", "[metrics]") {
   inferflux::MetricsRegistry registry;
   auto output = registry.RenderPrometheus();

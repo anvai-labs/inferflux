@@ -190,6 +190,9 @@ public:
   void RecordCudaLaneEnqueueReject(bool decode_lane);
   void RecordCudaLaneCollectTimeout(bool decode_lane);
   void RecordCudaLaneWorkerRestart();
+  void RecordRefillPrefillBatch(std::size_t rows, std::size_t retries);
+  void RecordPhasedTime(double backend_ms, double admission_ms,
+                        double other_ms);
   void RecordDecodeStepLoops(const std::string &mode, std::size_t loops);
   void RecordPrefillChunkTruncation(const std::string &mode,
                                     std::size_t truncated_tokens);
@@ -450,6 +453,12 @@ private:
   mutable std::mutex scheduler_policy_metrics_mutex_;
   std::unordered_map<std::string, uint64_t> scheduler_policy_iterations_;
   mutable std::mutex scheduler_step_metrics_mutex_;
+  uint64_t refill_prefill_batches_{0};
+  uint64_t refill_prefill_rows_{0};
+  uint64_t refill_prefill_retries_{0};
+  uint64_t phased_backend_us_{0};
+  uint64_t phased_admission_us_{0};
+  uint64_t phased_other_us_{0};
   std::unordered_map<std::string, uint64_t> scheduler_decode_step_loops_;
   std::unordered_map<std::string, uint64_t>
       scheduler_prefill_chunk_truncations_;

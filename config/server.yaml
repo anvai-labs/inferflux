@@ -104,7 +104,8 @@ runtime:
 
   # Paged KV cache configuration
   paged_kv:
-    cpu_pages: 4096                 # Rule 5: Increase for large VRAM (256-512 for 3B models on GPU)
+    cpu_pages: 4096                 # Fixed host page budget unless max_cpu_pages is set
+    # max_cpu_pages: 8192           # Optional ceiling for on-demand growth
     eviction: lru                   # Cache eviction policy: lru or clock
 
 adapters: []
