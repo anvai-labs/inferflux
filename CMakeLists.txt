@@ -543,6 +543,11 @@ endif()
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_MTMD ${ENABLE_MTMD} CACHE BOOL "" FORCE)
+if(ENABLE_MTMD)
+  # Image inputs do not require the optional FFmpeg subprocess decoder.
+  set(MTMD_VIDEO OFF CACHE BOOL "Enable the libmtmd FFmpeg video decoder")
+endif()
 # Workaround: llama.cpp ggml-cuda CUDA host compiler version detection can fail
 # in WSL2, causing ggml_get_flags() to receive empty CCVER argument.
 # Disable ggml compiler warnings flags to skip the problematic detection path.
@@ -610,39 +615,9 @@ target_link_libraries(inferflux_core PUBLIC ${CMAKE_DL_LIBS})
 
 # §2.2 Multimodal support via libmtmd (ENABLE_MTMD=OFF by default)
 if(ENABLE_MTMD)
-  set(MTMD_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/external/llama.cpp/tools/mtmd)
-  target_sources(inferflux_core PRIVATE
-    ${MTMD_SRC_DIR}/mtmd.cpp
-    ${MTMD_SRC_DIR}/mtmd-audio.cpp
-    ${MTMD_SRC_DIR}/mtmd-helper.cpp
-    ${MTMD_SRC_DIR}/clip.cpp
-    ${MTMD_SRC_DIR}/models/cogvlm.cpp
-    ${MTMD_SRC_DIR}/models/conformer.cpp
-    ${MTMD_SRC_DIR}/models/glm4v.cpp
-    ${MTMD_SRC_DIR}/models/internvl.cpp
-    ${MTMD_SRC_DIR}/models/kimivl.cpp
-    ${MTMD_SRC_DIR}/models/kimik25.cpp
-    ${MTMD_SRC_DIR}/models/nemotron-v2-vl.cpp
-    ${MTMD_SRC_DIR}/models/llama4.cpp
-    ${MTMD_SRC_DIR}/models/llava.cpp
-    ${MTMD_SRC_DIR}/models/minicpmv.cpp
-    ${MTMD_SRC_DIR}/models/paddleocr.cpp
-    ${MTMD_SRC_DIR}/models/pixtral.cpp
-    ${MTMD_SRC_DIR}/models/qwen2vl.cpp
-    ${MTMD_SRC_DIR}/models/qwen3vl.cpp
-    ${MTMD_SRC_DIR}/models/siglip.cpp
-    ${MTMD_SRC_DIR}/models/whisper-enc.cpp
-    ${MTMD_SRC_DIR}/models/mobilenetv5.cpp
-    ${MTMD_SRC_DIR}/models/youtuvl.cpp
-  )
-  target_include_directories(inferflux_core PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/external/llama.cpp/tools/mtmd
-    ${CMAKE_CURRENT_SOURCE_DIR}/external/llama.cpp/tools
-  )
+  # The pinned upstream target owns the model source list and decoder dependencies.
+  target_link_libraries(inferflux_core PUBLIC mtmd)
   target_compile_definitions(inferflux_core PUBLIC INFERFLUX_HAS_MTMD=1)
-  if(NOT MSVC)
-    target_compile_options(inferflux_core PRIVATE -Wno-cast-qual)
-  endif()
   message(STATUS "ENABLE_MTMD=ON — libmtmd vision support enabled")
 else()
   message(STATUS "ENABLE_MTMD=OFF — multimodal support disabled (pass -DENABLE_MTMD=ON to enable)")

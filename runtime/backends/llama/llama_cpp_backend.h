@@ -21,11 +21,16 @@
 #include <llama.h>
 
 #ifdef INFERFLUX_HAS_MTMD
-#include "tools/mtmd/mtmd-helper.h"
-#include "tools/mtmd/mtmd.h"
+#include <mtmd.h>
 #endif
 
 namespace inferflux {
+
+#ifdef INFERFLUX_HAS_MTMD
+// Decode a still image and retain ownership until the prompt is tokenized.
+mtmd::bitmap DecodeImageBitmap(const mtmd_context *context,
+                               const DecodedImage &image);
+#endif
 
 // True when sampling is exactly argmax over the raw logits row: temperature
 // <= 0 with nothing that mutates logits (penalties, logit_bias). top_k /

@@ -1,8 +1,12 @@
 #include <catch2/catch_amalgamated.hpp>
 
 #include "runtime/multimodal/image_preprocessor.h"
+#ifdef INFERFLUX_HAS_MTMD
+#include "runtime/backends/llama/llama_cpp_backend.h"
+#endif
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -22,15 +26,42 @@ constexpr const char *kSmallJpegBase64 =
     "8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/"
     "aAAwDAQACEQMRAD8AJQAB/9k=";
 
-// Minimal 1x1 white PNG as base64 (RFC 2397 data URI).
+// Minimal 1x1 opaque black PNG as base64 (RFC 2397 data URI).
 constexpr const char *kSmallPngDataUri =
     "data:image/png;base64,"
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/"
-    "PchI6QAAAABJRU5ErkJggg==";
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY"
+    "42YAAAAASUVORK5CYII=";
 
 } // namespace
 
 namespace inferflux {
+
+#ifdef INFERFLUX_HAS_MTMD
+TEST_CASE("Vision backend decodes a PNG and transfers bitmap ownership",
+          "[multimodal][mtmd]") {
+  DecodedImage image;
+  std::string error;
+  image.raw_bytes =
+      ImagePreprocessor::DecodeBase64DataUri(kSmallPngDataUri, &error);
+  REQUIRE(error.empty());
+  image.image_id = "image-1";
+
+  // The still-image decoder needs no model or projector for a valid PNG.
+  auto bitmap = DecodeImageBitmap(nullptr, image);
+  REQUIRE(bitmap.ptr);
+  mtmd::bitmaps images;
+  images.entries.push_back(std::move(bitmap));
+  CHECK_FALSE(bitmap.ptr);
+  const auto &pixel = images.entries.front();
+  CHECK(pixel.id() == image.image_id);
+  CHECK(pixel.nx() == 1);
+  CHECK(pixel.ny() == 1);
+  REQUIRE(pixel.n_bytes() == 3);
+  CHECK(pixel.data()[0] == 0);
+  CHECK(pixel.data()[1] == 0);
+  CHECK(pixel.data()[2] == 0);
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // DecodeBase64DataUri tests
