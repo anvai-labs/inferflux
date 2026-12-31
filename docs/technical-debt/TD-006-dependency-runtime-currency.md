@@ -5,10 +5,10 @@ Priority: P0
 Owners: Runtime, Build, Release Engineering
 Dependencies: TD-002
 
-## Liability
+## Original liability
 
 Accelerator support depends on fast-moving toolchains and llama.cpp APIs. The
-pinned llama.cpp commit is from 2026-03-05 and is 2,353 commits behind upstream
+original llama.cpp commit was from 2026-03-05 and was 2,353 commits behind upstream
 v0.2.0 at this snapshot. InferFlux still used the retired `LLAMA_HIP` CMake flag,
 so a nominal ROCm build silently compiled CPU-only. Other pins also drift:
 Catch2 3.7.1 versus 3.15.3, nlohmann/json 3.11.3 versus 3.12.0, MLX-C 0.5.0
@@ -37,7 +37,7 @@ versus 0.6.0, and host ROCm 7.2 versus 7.14. yaml-cpp is intentionally pinned
 - Each upgrade has rollback instructions and no unexplained correctness,
   throughput, memory, or startup regression.
 
-## Current Evidence
+## Earlier evidence
 
 The ROCm flag is corrected to `GGML_HIP`, and a clean `gfx1201` build now compiles
 the HIP backend. CPU and ROCm each pass 43 model-free tests; CUDA passes 53.
@@ -49,6 +49,14 @@ lost-wakeup cause of the prior ROCm timeout is fixed under TD-007.
 six direct dependencies. It records immutable refs/digests, vendored artifact
 hashes, supported toolchains, ownership, upgrade targets, and rollback. CI
 checks the manifest against the llama.cpp gitlink, CMake fetch pins, and local
-artifact hashes; CycloneDX and SPDX generation consumes the same data. The
-llama.cpp `v0.2.0` upgrade remains an isolated follow-up because its 2,353-commit
-API delta must not be mixed with the baseline and lifecycle corrections.
+artifact hashes; CycloneDX and SPDX generation consumes the same data.
+
+## December 2026 dependency update
+
+The repository moved from llama.cpp v0.7.0 to v1.3.0 (`f1abd29`).
+The InferFlux-owned nlohmann header still matches the copy vendored by
+llama.cpp byte for byte. The [ROCm compiler workaround](../ROCM_INSTALLATION_GUIDE_WSL.md#flash-attention-build-on-gfx1201)
+is specific to the tested HIP compiler and GPU target. To roll back,
+restore the previous gitlink, manifest and CMake settings together,
+run `git submodule update --init --recursive` and rebuild each backend
+in a fresh directory.

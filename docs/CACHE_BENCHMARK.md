@@ -217,17 +217,18 @@ answer. Neither check establishes accuracy on arbitrary prompts.
 
 We used the [same host and Q4_K_M files](LOCAL_SERVING.md) for both
 servers, with a separate build of llama.cpp v1.3.0
-(`f1abd29bce8675f9c57a8d970e8a520b37f87b2a`). The repository dependency
-remains at v0.7.0. For each card, both executables loaded the same
-`libllama` and GGML shared libraries. We used CUDA 13.2 or ROCm 7.2 with
+(`f1abd29bce8675f9c57a8d970e8a520b37f87b2a`). The repository still used v0.7.0
+at the time. It now pins the tested v1.3.0 revision. For each card,
+both executables loaded the same `libllama` and GGML shared libraries. We used CUDA 13.2 or ROCm 7.2 with
 HIP graphs enabled. One generated HIP Flash Attention file,
 `fattn-mma-f16-instance-f16-f16-ncols1_64-ncols2_1.cu`, used `-O2`
 to avoid a compiler register allocation failure at `-O3`. We kept the
 other Release settings. The local InferFlux Qwen4 template override
 disabled thinking and matched the single-turn `qwen4-text` construction in
 `request_body`. InferFlux received chat messages and llama-server received
-rendered prompts at its completions endpoint. The template override and
-build workaround are specific to this experiment.
+rendered prompts at its completions endpoint. The template override
+was specific to this experiment. The repository now applies the [compiler workaround](ROCM_INSTALLATION_GUIDE_WSL.md#flash-attention-build-on-gfx1201)
+only on the affected toolchain.
 
 The comparison covered 736 timed requests and 48 order-number checks
 across 21 processes. The servers ran one at a time, with full layer offload, Flash Attention,

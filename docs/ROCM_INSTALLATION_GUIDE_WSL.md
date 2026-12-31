@@ -478,6 +478,24 @@ export HSA_OVERRIDE_GFX_VERSION=12.0.0
 
 ## Troubleshooting
 
+### Flash Attention build on gfx1201
+
+InferFlux pins llama.cpp v1.3.0 at `f1abd29`. On the Radeon AI PRO
+R9700, the ROCm 7.2.0 HIP compiler rejected one FP16 specialization at
+`-O3` with an incorrect register class for `V_CMP_NE_U32_e32`.
+In Release builds targeting `gfx1201`, CMake checks the HIP compiler
+banner for `roc-7.2.0` and appends `-O2` to that file alone in
+`ggml-hip`. Flash Attention stays enabled. CUDA and other HIP files
+keep their original flags.
+
+To verify a build, configure with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`
+and inspect the last optimization flag for
+`fattn-mma-f16-instance-f16-f16-ncols1_64-ncols2_1.cu` in
+`compile_commands.json`. The ROCm 7.2.1 compiler passed an isolated
+`-O3` compile of this file. That probe used 7.2.0 headers and does
+not qualify a complete ROCm 7.2.1 installation. When changing compilers,
+start with a fresh build directory.
+
 ### HIP stream shutdown warning
 
 On a Radeon AI PRO R9700 with ROCm 7.2 under WSL2, some processes

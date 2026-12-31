@@ -196,7 +196,7 @@ add_library(inferflux_core STATIC
   runtime/multimodal/image_preprocessor.cpp
   runtime/multimodal/image_preprocessor.h
   external/llama.cpp/common/json-schema-to-grammar.cpp
-  # llama.cpp 0.7: schema-to-grammar now builds on common_json (methods in
+  # Schema-to-grammar builds on common_json (methods in
   # common/json.cpp), common_chat_schema (common/json-schema.cpp), the shared
   # common_trie (common/trie.cpp) and the unicode codepoint helpers
   # (common/unicode.cpp).
@@ -558,6 +558,25 @@ if(ENABLE_CUDA AND CUDAToolkit_FOUND AND ENABLE_ROCM AND GGML_HIP)
   set(BUILD_SHARED_LIBS ON CACHE BOOL "Required by GGML_BACKEND_DL" FORCE)
 endif()
 add_subdirectory(external/llama.cpp EXCLUDE_FROM_ALL)
+
+# ROCm 7.2.0 fails to compile this Flash Attention specialization at -O3
+# on gfx1201 (invalid V_CMP_NE_U32_e32 register class). The LLVM version
+# alone cannot distinguish the affected compiler from the tested 7.2.1 build.
+if(TARGET ggml-hip AND CMAKE_HIP_COMPILER)
+  get_target_property(_hip_archs ggml-hip HIP_ARCHITECTURES)
+  if(_hip_archs MATCHES "(^|;)gfx1201(:[^;]+)?(;|$)")
+    execute_process(COMMAND "${CMAKE_HIP_COMPILER}" --version
+                    OUTPUT_VARIABLE _hip_banner RESULT_VARIABLE _hip_result)
+    if(_hip_result EQUAL 0 AND _hip_banner MATCHES "roc-7[.]2[.]0([ \n]|$)")
+      message(STATUS "ROCm 7.2.0 gfx1201: using -O2 for the FP16 64x1 Flash Attention unit in Release")
+      set_property(SOURCE
+        "${CMAKE_CURRENT_SOURCE_DIR}/external/llama.cpp/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_64-ncols2_1.cu"
+        TARGET_DIRECTORY ggml-hip APPEND PROPERTY COMPILE_OPTIONS
+        "$<$<CONFIG:Release>:-O2>")
+    endif()
+  endif()
+endif()
+
 if(GGML_BACKEND_DL)
   foreach(_backend IN LISTS GGML_AVAILABLE_BACKENDS)
     if(TARGET ${_backend})
