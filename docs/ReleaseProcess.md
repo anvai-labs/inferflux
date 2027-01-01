@@ -35,9 +35,10 @@ flowchart LR
 Prepare the release branch from the agreed develop revision before candidate CI. Record its
 source SHA and independent review, then promote through the protected branch workflow.
 Rebasing or adding runtime fixes invalidates earlier exact-revision evidence for promotion.
-The [v0.7.0 upgrade guide](releases/v0.7.0.md) covers bounded scheduler growth,
-prompt reuse and llama.cpp v1.3.0. The [v0.6.1 record](releases/v0.6.1.md) tracks
-the dedup-round-7 maintenance release. The [v0.6.0 record](releases/v0.6.0.md) documents the published
+The [v0.7.0 record](releases/v0.7.0.md) documents the published scheduler
+growth, prompt reuse and llama.cpp v1.3.0 release. The
+[v0.6.1 record](releases/v0.6.1.md) tracks the published dedup-round-7
+maintenance release. The [v0.6.0 record](releases/v0.6.0.md) documents the published
 KV-reuse and llama.cpp-v0.7.0 feature release; the [v0.5.3 record](releases/v0.5.3.md)
 documents the published ROCr spin-thread maintenance release; the [v0.5.2 record](releases/v0.5.2.md) documents the published
 scheduler-accounting maintenance release and the [v0.5.1 candidate record](releases/v0.5.1.md)
