@@ -220,7 +220,7 @@ std::string MlxBackend::Generate(
     if (should_stop && should_stop())
       break;
 
-    std::string piece = tokenizer_.Decode({next_tok}, /*skip_special=*/true);
+    std::string piece = tokenizer_.DecodeGeneratedPiece(next_tok);
     output += piece;
 
     ++decode_tokens;
@@ -291,8 +291,7 @@ LlamaCppBackend::PrefillResult MlxBackend::Prefill(const std::string &prompt,
   if (first_tok < 0 || first_tok == tokenizer_.EosId())
     return {n_past, true, -1, ""};
 
-  std::string first_piece =
-      tokenizer_.Decode({first_tok}, /*skip_special=*/true);
+  std::string first_piece = tokenizer_.DecodeGeneratedPiece(first_tok);
   return {n_past, true, first_tok, first_piece};
 }
 
@@ -322,8 +321,7 @@ MlxBackend::PrefillPartial(const std::string &prompt, int sequence_id,
   if (first_tok < 0 || first_tok == tokenizer_.EosId())
     return {n_past, true, -1, ""};
 
-  std::string first_piece =
-      tokenizer_.Decode({first_tok}, /*skip_special=*/true);
+  std::string first_piece = tokenizer_.DecodeGeneratedPiece(first_tok);
   return {n_past, true, first_tok, first_piece};
 }
 
@@ -355,7 +353,7 @@ std::string MlxBackend::Decode(
     if (should_stop && should_stop())
       break;
 
-    std::string piece = tokenizer_.Decode({current_tok}, /*skip_special=*/true);
+    std::string piece = tokenizer_.DecodeGeneratedPiece(current_tok);
     output += piece;
     if (out_generated_tokens)
       ++*out_generated_tokens;
@@ -439,7 +437,7 @@ MlxBackend::ExecuteUnifiedBatch(const std::vector<UnifiedBatchInput> &inputs) {
       results[i].token = -1;
     } else {
       results[i].token = tok;
-      results[i].piece = tokenizer_.Decode({tok}, /*skip_special=*/true);
+      results[i].piece = tokenizer_.DecodeGeneratedPiece(tok);
     }
   }
   return results;

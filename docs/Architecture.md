@@ -79,11 +79,13 @@ The diagram follows a single group with optional decode refill.
 flowchart TD
     Q["Rank requests and check routing"] --> T["Count rendered prompt pages after prefix reuse"]
     T --> V{"Enough free pages?"}
-    V -->|No| W["Grow within the host limit, then try swapping if needed"]
+    V -->|No| W["Grow if the request fits under the host limit"]
     W --> G{"Sequence slot and scheduler pages available?"}
     V -->|Yes| G
     G -->|Yes| P["Reserve resources and prefill prompts"]
-    G -->|No| H["Release partial reservations and use individual generation"]
+    G -->|No| H{"Can fallback reserve sequence zero?"}
+    H -->|Yes| I["Run individually and release the lease"]
+    H -->|No| J["Return sequence_overloaded"]
     P --> D["Run one decode step on the active rows"]
     D --> F{"Any rows finished?"}
     F -->|No| D
@@ -108,7 +110,7 @@ limits of the performance evidence.
 Client concurrency and the width of a GPU decode step are separate
 measurements. A request needs a sequence slot and enough logical pages
 to enter phased execution. With eight new 1,024-token prompts, the
-scheduler requests 520 pages before prefix reuse or swapping. With a fixed
+scheduler requests 520 pages before prefix reuse. With a fixed
 256-page limit we observed individual generation on the llama.cpp providers.
 Check the [page sizing rule](CONFIG_REFERENCE.md#kv-cache) and the
 decode step counters when increasing the prompt length. The
@@ -118,9 +120,12 @@ compare individual and phased execution on the same GPUs.
 The paged cache checks aggregate demand under a mutex. When a request
 fits within the configured ceiling, the cache extends the page table,
 CLOCK reference bits and host swap handles before returning page IDs.
-Live IDs remain stable. Above the ceiling, the scheduler retains its
-swap and individual generation paths. Extra data buffers are released
-on the last reference. The table can stay large without keeping all
+Live IDs remain stable. When a request cannot reserve pages, selected
+rows keep their references. Individual llama.cpp generation clears sequence
+zero, so the executor must reserve that slot first. A paused request or a
+retained session can still own it. In that case the server returns
+[`sequence_overloaded`](API_SURFACE.md#sequence-overload).
+Extra buffers are released on the last reference. The table can stay large without keeping all
 those buffers allocated. In the [automatic growth experiment](LOCAL_SERVING.md#automatic-page-growth),
 capacity rose from 32 to 153 to 585 pages on both GPUs. At 1,024 tokens
 the extra 65 pages covered one incoming reservation before the scheduler
@@ -396,7 +401,7 @@ Backend parity principles (from the retired Backend Parity design note):
 | KV cache | Separate lifecycle from weights; precision is fixed at model-load scope |
 | KV sizing | InferFlux CUDA can auto-tune max sequence length against a VRAM budget and exports planning metrics |
 | Prefix reuse | Radix-trie prefix cache (`RadixPrefixCache`) with backend-verified KV consistency and balanced acquire/release accounting |
-| Session reuse | Optional `session_id` lease layer with TTL; disabled in decode-worker mode today |
+| Session reuse | Optional leases keyed by cache subject and `session_id`, bound to the original backend and disabled in decode-worker mode |
 | Slot lifecycle | Universal slot manager with generation counters; stale-KV reuse and hybrid-memory trim fixed (#162) |
 
 ## 7) Distributed Runtime Status

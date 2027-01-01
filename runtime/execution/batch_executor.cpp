@@ -455,13 +455,14 @@ BatchExecutor::BatchExecutor(
     std::shared_ptr<PagedKVCache> cache, std::shared_ptr<ModelRouter> router,
     std::shared_ptr<SpeculativeDecoder> speculative_decoder,
     UnifiedBatchTuning tuning, MetricsRegistry *metrics,
-    std::shared_ptr<RadixPrefixCache> prefix_cache)
+    std::shared_ptr<RadixPrefixCache> prefix_cache,
+    scheduler::SequenceSlotManager *slots)
     : tokenizer_(tokenizer), device_(std::move(device)),
       cache_(std::move(cache)), router_(std::move(router)),
       speculative_decoder_(std::move(speculative_decoder)),
       tuning_(NormalizeUnifiedBatchTuning(tuning)),
       metrics_(metrics ? *metrics : GlobalMetrics()),
-      prefix_cache_(std::move(prefix_cache)) {}
+      prefix_cache_(std::move(prefix_cache)), slots_(slots) {}
 
 std::vector<InferenceResult> BatchExecutor::ExecuteBatch(
     const RequestBatch &batch,
@@ -562,7 +563,8 @@ void BatchExecutor::ExecuteBatch(
               continue;
             for (size_t j = 0; j < group.batch.requests.size(); ++j) {
               const auto &path = group.batch.requests[j]->cache_execution_path;
-              if (group.backends[j] == group.backends[i] &&
+              if (!results[j].sequence_overloaded &&
+                  group.backends[j] == group.backends[i] &&
                   (path == "full_generate" || path == "full_generate_images"))
                 row->cache_prefill_complete = false;
             }
@@ -816,20 +818,47 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
     }
   }
 
-  // Full generation (including image and speculative fallback) writes
-  // sequence zero independently of the scheduler's lease pool.
-  if (prefix_cache_ && backend_ready &&
+  // Generate clears sequence zero. A yielded row or a retained session
+  // can still own it after the other rows in this batch have returned.
+  struct FallbackLease {
+    scheduler::SequenceSlotManager *slots;
+    const BackendInterface *owner{nullptr};
+    ~FallbackLease() {
+      if (owner)
+        slots->EndStandalone(owner);
+    }
+  } fallback{slots_};
+  if (backend_ready &&
       (inference.n_past < 0 || inference.sequence_id < 0 ||
-       (speculative_decoder_ && speculative_decoder_->Enabled())))
-    prefix_cache_->EvictSequence(backend.get(), 0);
-
-  int kv_page = -1;
-  if (cache_) {
-    try {
-      kv_page = cache_->ReservePage();
-      if (kv_page >= 0) {
-        inference.block_table = {kv_page};
+       (speculative_decoder_ && speculative_decoder_->Enabled()))) {
+    if (prefix_cache_)
+      prefix_cache_->EvictSequence(backend.get(), 0);
+    if (slots_ && inference.sequence_id != 0 &&
+        dynamic_cast<LlamaCppBackend *>(backend.get())) {
+      if (!slots_->TryBeginStandalone(backend.get())) {
+        inference.phase = RequestPhase::kAborted;
+        response.no_backend = true;
+        response.sequence_overloaded = true;
+        response.completion = "sequence_overloaded";
+        return outcome;
       }
+      fallback.owner = backend.get();
+    }
+  }
+
+  // A prefilled row owns its prompt pages until the scheduler retires it.
+  // Only full generation without an existing table needs a temporary page.
+  struct ScratchPage {
+    PagedKVCache *cache;
+    int id{-1};
+    ~ScratchPage() {
+      if (id >= 0)
+        cache->ReleasePage(id);
+    }
+  } scratch{cache_.get()};
+  if (cache_ && inference.block_table.empty()) {
+    try {
+      scratch.id = cache_->ReservePage();
     } catch (const std::exception &ex) {
       log::Error("batch_executor",
                  std::string("KV cache reserve failed: ") + ex.what());
@@ -1033,11 +1062,6 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
         inference.output_tokens.clear();
         inference.phase = RequestPhase::kFinished;
         inference.fairness.yielded = false;
-        if (cache_ && kv_page >= 0) {
-          cache_->ReleaseBlocks(inference.block_table);
-          kv_page = -1;
-          inference.block_table.clear();
-        }
         MarkFirstTokenIfUnset(inference);
         return outcome;
       }
@@ -1062,10 +1086,6 @@ BatchExecutor::ExecutionOutcome BatchExecutor::ExecuteRequest(
   if (inference.output_tokens.empty() &&
       !IsNonAccumulatingCompletion(response.completion)) {
     inference.output_tokens = tokenizer_->Encode(response.completion);
-  }
-  if (cache_ && kv_page >= 0) {
-    cache_->ReleaseBlocks(inference.block_table);
-    inference.block_table.clear();
   }
 
   MarkFirstTokenIfUnset(inference);

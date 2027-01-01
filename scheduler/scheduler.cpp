@@ -27,6 +27,12 @@ namespace inferflux {
 
 namespace {
 
+// Length-prefix the subject so arbitrary session IDs cannot collide.
+std::string SessionKey(const InferenceRequest &req) {
+  return std::to_string(req.cache_subject.size()) + ":" + req.cache_subject +
+         req.session_id;
+}
+
 // Opt-in, bounded capture for a single caller-selected correlation prefix.
 // Never emit token IDs, prompt text, response text, or raw session IDs.
 void LogCacheDecision(const InferenceRequest &req,
@@ -77,7 +83,7 @@ void LogCacheDecision(const InferenceRequest &req,
     static std::unordered_map<std::string, PreviousPrompt> previous;
     // At most 64 captured events can add entries. Keep token IDs in memory
     // solely for exact comparison; neither IDs nor prompt contents are logged.
-    const auto key = req.resolved_model + '\0' + req.session_id;
+    const auto key = req.resolved_model + '\0' + SessionKey(req);
     std::lock_guard<std::mutex> lock(previous_mutex);
     const auto found = previous.find(key);
     if (found == previous.end() || found->second.request_id != req.id) {
@@ -864,13 +870,11 @@ Scheduler::Scheduler(SimpleTokenizer &tokenizer,
   tuning.decode_burst_tokens = config_.decode_burst_tokens;
   tuning.chunked_prefill_tokens = config_.chunked_prefill_tokens;
   tuning.mixed_prefill_budget_ratio = config_.mixed_prefill_budget_ratio;
-  executor_ = std::make_unique<BatchExecutor>(&tokenizer_, device_, cache_,
-                                              router_, speculative_decoder_,
-                                              tuning, metrics_, prefix_cache_);
-
-  // Initialize sequence slot manager for universal KV cache tracking.
   slot_manager_ =
       std::make_unique<scheduler::SequenceSlotManager>(slot_capacity);
+  executor_ = std::make_unique<BatchExecutor>(
+      &tokenizer_, device_, cache_, router_, speculative_decoder_, tuning,
+      metrics_, prefix_cache_, slot_manager_.get());
 
   // Enable decode worker pool when a positive pool size is configured.
   // With use_decode_workers_=true, ProcessBatch only runs Prefill and
@@ -938,7 +942,7 @@ Scheduler::~Scheduler() {
   if (session_handle_manager_) {
     auto remaining_sessions = session_handle_manager_->DrainAll();
     for (const auto &state : remaining_sessions) {
-      ReleaseSessionState(state, nullptr);
+      ReleaseSessionState(state);
     }
   }
   RefreshNativeKvMemoryMetrics();
@@ -1358,16 +1362,24 @@ void Scheduler::DecodeWorkerLoop() {
                   uint64_t seq_generation = 0;
                   int seq_id = AllocSeqSlot(
                       static_cast<int64_t>(pending->sequence), &seq_generation,
-                      pending->resolved_backend->SequenceCapacity());
+                      pending->resolved_backend->SequenceCapacity(), nullptr,
+                      nullptr, pending->resolved_backend.get());
                   if (seq_id >= 0) {
                     if (pending->resolved_backend->HydrateSequence(
                             seq_id, pkt->kv_blob)) {
-                      pending->inference.sequence_id = seq_id;
-                      pending->inference.sequence_generation = seq_generation;
-                      pending->inference.n_past = pkt->n_past;
+                      // A serialized handoff replaces the source lease only
+                      // after the destination has accepted the KV state.
+                      auto &inf = pending->inference;
+                      if (inf.sequence_id >= 0 && inf.sequence_id != seq_id)
+                        FreeSeqSlot(inf.sequence_id, inf.sequence_generation,
+                                    pending->resolved_backend);
+                      inf.sequence_id = seq_id;
+                      inf.sequence_generation = seq_generation;
+                      inf.n_past = pkt->n_past;
                       return true;
                     }
-                    FreeSeqSlot(seq_id, seq_generation);
+                    FreeSeqSlot(seq_id, seq_generation,
+                                pending->resolved_backend);
                   }
                   return false;
                 }
@@ -2210,7 +2222,7 @@ void Scheduler::FinishStandalonePrefill(StandalonePrefill &row,
     if (cache_)
       cache_->ReleaseBlocksRef(inf.block_table);
     if (row.reused_session_state && inf.session_lease_acquired)
-      session_handle_manager_->DiscardLeasedState(inf.session_id);
+      session_handle_manager_->DiscardLeasedState(SessionKey(inf));
     FreeSeqSlot(seq_id, row.state.sequence_generation, backend);
     inf.block_table.clear();
     ResetSequenceLease(&inf);
@@ -2407,9 +2419,9 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
         bool prefix_hit = false;
         bool reused_session_state = false;
         if (RequestUsesSessionHandle(inf) && !inf.session_lease_acquired) {
-          auto lease = session_handle_manager_->AcquireLease(inf.session_id);
+          auto lease = session_handle_manager_->AcquireLease(SessionKey(inf));
           for (const auto &cleanup_state : lease.cleanup_states) {
-            ReleaseSessionState(cleanup_state, nullptr);
+            ReleaseSessionState(cleanup_state);
           }
           if (lease.status ==
               scheduler::SessionHandleManager::LeaseResult::Status::kAcquired) {
@@ -2424,8 +2436,9 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
                   lease.state.model_id == resolved_model;
               const bool prompt_compatible = TokensHavePrefix(
                   inf.bpe_prompt_tokens, lease.state.prompt_tokens);
-              if (model_compatible && prompt_compatible &&
-                  lease.state.sequence_id >= 0) {
+              if (model_compatible &&
+                  lease.state.backend.lock() == pending->resolved_backend &&
+                  prompt_compatible && lease.state.sequence_id >= 0) {
                 prefix_hit = true;
                 reused_session_state = true;
                 cached_seq_id = lease.state.sequence_id;
@@ -2436,8 +2449,8 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
               } else {
                 LogCacheDecision(inf, pending->resolved_backend.get(),
                                  "session_incompatible");
-                ReleaseSessionState(lease.state, pending->resolved_backend);
-                session_handle_manager_->DiscardLeasedState(inf.session_id);
+                ReleaseSessionState(lease.state);
+                session_handle_manager_->DiscardLeasedState(SessionKey(inf));
               }
             }
           } else {
@@ -2516,6 +2529,7 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
                 std::to_string(kv_max_seq) +
                 " tokens (raise INFERFLUX_CUDA_KV_MAX_SEQ for long-context "
                 "workloads, or reduce max_tokens)";
+            FinalizeSessionLease(pending.get(), false);
             pending->promise.set_value(std::move(overflow));
             continue;
           }
@@ -2530,21 +2544,12 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
                 ? (total_blocks_needed - warm_blocks)
                 : 0;
 
+        // Selected rows can finish without another queue visit to restore
+        // swapped pages. Keep their references intact, including shared
+        // prefixes. A reservation miss uses individual generation below.
         std::vector<int> new_blocks;
-        if (cache_) {
+        if (cache_)
           new_blocks = cache_->TryReserveBlocks(new_blocks_needed);
-          if (new_blocks_needed && new_blocks.empty()) {
-            // Only preempt another row after exhausting the page budget.
-            for (auto it = selection.pending.rbegin();
-                 it != selection.pending.rend(); ++it) {
-              auto &victim = *it;
-              if (victim != pending && TrySwapOut(victim->inference)) {
-                new_blocks = cache_->TryReserveBlocks(new_blocks_needed);
-                break;
-              }
-            }
-          }
-        }
 
         uint64_t seq_generation =
             reused_session_state ? cached_seq_generation : 0;
@@ -2580,7 +2585,8 @@ Scheduler::PendingList Scheduler::PrepareBatch(BatchSelection selection,
             resident_prefix
                 ? cached_seq_id
                 : AllocSeqSlot(request_id, &seq_generation, capacity,
-                               &evicted_sequences, &retired_donor_sequences);
+                               &evicted_sequences, &retired_donor_sequences,
+                               pending->resolved_backend.get());
         // Give slots back to admission after a cold, saturated wave. A
         // useful prefix, a single request or a batch with spare capacity
         // still seeds the cache. The next wave can donate again.
@@ -3453,7 +3459,8 @@ void Scheduler::ApplyFairness(BatchSelection *selection) {
 
 int Scheduler::AllocSeqSlot(int64_t request_id, uint64_t *generation_out,
                             int sequence_capacity, int *evicted_sequences,
-                            std::vector<int> *retired_sequence_ids) {
+                            std::vector<int> *retired_sequence_ids,
+                            const BackendInterface *backend) {
   if (evicted_sequences) {
     *evicted_sequences = 0;
   }
@@ -3461,7 +3468,8 @@ int Scheduler::AllocSeqSlot(int64_t request_id, uint64_t *generation_out,
   if (!slot_manager_) {
     return -1;
   }
-  auto lease = slot_manager_->AcquireLease(request_id, sequence_capacity);
+  auto lease =
+      slot_manager_->AcquireLease(request_id, sequence_capacity, backend);
   if (!lease && prefix_cache_) {
     // Slot pressure: every slot is held by a warm radix donation. Retire the
     // LRU donated sequence (the eviction callback clears its backend KV and
@@ -3479,7 +3487,8 @@ int Scheduler::AllocSeqSlot(int64_t request_id, uint64_t *generation_out,
       if (retired_sequence_ids) {
         retired_sequence_ids->push_back(retired_donor);
       }
-      lease = slot_manager_->AcquireLease(request_id, sequence_capacity);
+      lease =
+          slot_manager_->AcquireLease(request_id, sequence_capacity, backend);
     }
   }
   if (!lease) {
@@ -3624,20 +3633,16 @@ void Scheduler::FreeSeqSlot(int slot, uint64_t generation,
 }
 
 void Scheduler::ReleaseSessionState(
-    const scheduler::SessionHandleState &state,
-    std::shared_ptr<LlamaCppBackend> backend_hint) {
+    const scheduler::SessionHandleState &state) {
   if (state.sequence_id < 0 && state.block_table.empty()) {
     return;
-  }
-  if (!backend_hint && router_ && !state.model_id.empty()) {
-    backend_hint = std::dynamic_pointer_cast<LlamaCppBackend>(
-        router_->GetBackend(state.model_id));
   }
   if (cache_ && !state.block_table.empty()) {
     cache_->ReleaseBlocksRef(state.block_table);
   }
   if (state.sequence_id >= 0) {
-    FreeSeqSlot(state.sequence_id, state.sequence_generation, backend_hint);
+    FreeSeqSlot(state.sequence_id, state.sequence_generation,
+                state.backend.lock());
   }
 }
 
@@ -3672,11 +3677,12 @@ void Scheduler::FinalizeSessionLease(PendingRequest *pending,
     state.model_id = inference.resolved_model.empty()
                          ? inference.model
                          : inference.resolved_model;
+    state.backend = pending->resolved_backend;
     state.sequence_id = inference.sequence_id;
     state.sequence_generation = inference.sequence_generation;
     state.prompt_tokens = inference.bpe_prompt_tokens;
     state.block_table = inference.block_table;
-    session_handle_manager_->CommitLease(inference.session_id, state);
+    session_handle_manager_->CommitLease(SessionKey(inference), state);
     inference.block_table.clear();
     ResetSequenceLease(&inference);
     inference.session_lease_acquired = false;
@@ -3689,7 +3695,7 @@ void Scheduler::FinalizeSessionLease(PendingRequest *pending,
     // AcquireLease copied the retained table into this active request. Once
     // these references are retired, the manager must not keep its stale copy
     // for a later restore, expiry, or drain after the pages have been recycled.
-    session_handle_manager_->DiscardLeasedState(inference.session_id);
+    session_handle_manager_->DiscardLeasedState(SessionKey(inference));
     if (cache_ && !inference.block_table.empty()) {
       cache_->ReleaseBlocksRef(inference.block_table);
     }
@@ -3698,7 +3704,7 @@ void Scheduler::FinalizeSessionLease(PendingRequest *pending,
                 pending->resolved_backend);
     ResetSequenceLease(&inference);
   }
-  session_handle_manager_->ReleaseLease(inference.session_id);
+  session_handle_manager_->ReleaseLease(SessionKey(inference));
   inference.session_lease_acquired = false;
 }
 
@@ -3753,7 +3759,7 @@ void Scheduler::EvictionWorkerLoop() {
     if (session_handle_manager_) {
       auto expired_sessions = session_handle_manager_->CollectExpired();
       for (const auto &state : expired_sessions) {
-        ReleaseSessionState(state, nullptr);
+        ReleaseSessionState(state);
       }
       if (!expired_sessions.empty()) {
         log::Info("scheduler", "Released " +
@@ -3866,22 +3872,6 @@ bool Scheduler::TrySwapIn(InferenceRequest &inf) {
     inf.block_table = std::move(target_blocks);
     inf.swapped_host_handles.clear();
     inf.is_swapped = false;
-    return true;
-  } catch (const std::exception &) {
-    return false;
-  }
-}
-
-bool Scheduler::TrySwapOut(InferenceRequest &inf) {
-  if (inf.is_swapped || inf.block_table.empty() || !cache_)
-    return false;
-
-  try {
-    inf.swapped_host_handles = cache_->SwapOut(inf.block_table);
-    inf.block_table.clear();
-    inf.is_swapped = true;
-    metrics_->RecordFairnessPreemption(
-        inf.fairness.priority_level); // Reuse preemption metric for swap
     return true;
   } catch (const std::exception &) {
     return false;

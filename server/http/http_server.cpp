@@ -3682,6 +3682,14 @@ void HttpServer::HandleClient(ClientSession &session) {
         total_completion_tokens += r.completion_tokens;
         all_results.push_back(std::move(r));
       }
+      if (std::any_of(all_results.begin(), all_results.end(),
+                      [](const auto &r) { return r.sequence_overloaded; })) {
+        if (metrics_)
+          metrics_->RecordError();
+        SendAll(session, BuildResponse(BuildErrorBody("sequence_overloaded"),
+                                       503, "Service Unavailable"));
+        return;
+      }
 
       // If best_of > n, rank by cumulative logprob and keep top n.
       if (n_generate > n_return) {
@@ -3969,6 +3977,20 @@ void HttpServer::HandleClient(ClientSession &session) {
     try {
       auto future = scheduler_->Generate(std::move(req));
       auto result = future.get();
+      if (result.sequence_overloaded) {
+        if (metrics_)
+          metrics_->RecordError();
+        const auto error = BuildErrorBody("sequence_overloaded");
+        if (parsed.stream) {
+          std::lock_guard<std::mutex> lock(*stream_mutex);
+          stream_active->store(false);
+          SendAll(session, "data: " + error + "\n\ndata: [DONE]\n\n");
+        } else {
+          SendAll(session, BuildResponse(error, 503, "Unavailable",
+                                         trace_response_header));
+        }
+        return;
+      }
       if (result.no_backend) {
         if (metrics_) {
           metrics_->RecordError();

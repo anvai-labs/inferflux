@@ -49,6 +49,12 @@ public:
   std::string Decode(const std::vector<int32_t> &ids, bool skip_special = true,
                      bool strip_prefix = true) const;
 
+  // A generated piece continues the prompt. Its leading space is a real
+  // word boundary, even when this is the first sampled token.
+  std::string DecodeGeneratedPiece(int32_t id) const {
+    return Decode({id}, /*skip_special=*/true, /*strip_prefix=*/false);
+  }
+
   int32_t BosId() const { return bos_id_; }
   int32_t EosId() const { return eos_id_; }
   int32_t VocabSize() const { return vocab_size_; }

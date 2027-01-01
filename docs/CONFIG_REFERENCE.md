@@ -376,6 +376,10 @@ adding that histogram's sum to admission time would count work twice.
 Session handle contract:
 - API behavior remains stateless by default.
 - `session_id` support is opt-in and only active when `session_handles.enabled=true`.
+- Session leases use the authenticated cache subject and session ID together.
+  When a gateway shares one credential across users, assign a separate
+  session ID per conversation. A model switch or a new backend instance
+  requires fresh prefill.
 - KV dtype stays server/model-load scoped (`runtime.cuda.kv_cache_dtype`), not per request/session.
 - `runtime.scheduler.policy` can be overridden with `INFERFLUX_SCHED_POLICY`.
 
@@ -484,8 +488,9 @@ prefixes and other active requests. The eight-client tests reached
 585 pages with one incoming reservation before prefix retirement.
 The scheduler first uses free pages,
 then grows by the shortfall if the entire request fits under the ceiling.
-Under pressure it can swap blocks or send requests through individual
-generation.
+If the reservation still fails, the scheduler tries individual generation.
+Rows already selected keep their pages. When sequence zero is busy,
+llama.cpp fallback can return [`sequence_overloaded`](API_SURFACE.md#sequence-overload).
 
 Each primary page holds 16 KiB of host data when allocated. At 1,024
 pages that is up to 16 MiB of primary data. Swap storage, bookkeeping
